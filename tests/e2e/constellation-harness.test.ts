@@ -18,6 +18,22 @@ import { join, resolve } from "node:path";
 const CXN_BIN = resolve(import.meta.dirname, "../../zig-out/bin/cxn");
 const TIMEOUT = 30_000;
 
+// Reads `pub const version = "...";` from a Zig source file, so a version
+// bump never leaves a stale literal in these tests.
+function zigSourceVersion(relativePath: string): string {
+  const source = readFileSync(resolve(import.meta.dirname, "../..", relativePath), "utf8");
+  const match = source.match(/^pub const version = "([^"]+)";$/m);
+  if (!match) throw new Error(`could not read the version in ${relativePath}`);
+  return match[1]!;
+}
+
+const CXN_VERSION = zigSourceVersion("src/constellation/runtime.zig");
+const FX_VERSION = zigSourceVersion("src/main.zig");
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 const ALLOWED_PUBLIC_RESPONSE_FIELDS = new Set([
   "model",
   "stream",
@@ -638,7 +654,7 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(initResp.error).toBeUndefined();
     expect(initResp.result.agentInfo.name).toBe("cxn");
     expect(initResp.result.agentInfo.title).toBe("cxn");
-    expect(initResp.result.agentInfo.version).toBe("0.2.1");
+    expect(initResp.result.agentInfo.version).toBe(CXN_VERSION);
     expect(initResp.result.agentCapabilities.loadSession).toBe(true);
 
     const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
@@ -1251,9 +1267,11 @@ describe("cxn Constellation-exclusive harness", () => {
     });
     expect(ver.code).toBe(0);
     expect(ver.stderr).toBe("");
-    expect(ver.stdout).toContain("cxn 0.2.1");
-    expect(ver.stdout).toContain("fx 0.0.18");
-    expect(ver.stdout).toMatch(/cxn 0\.2\.0 \(fx 0\.0\.18\b/);
+    expect(ver.stdout).toContain(`cxn ${CXN_VERSION}`);
+    expect(ver.stdout).toContain(`fx ${FX_VERSION}`);
+    expect(ver.stdout).toMatch(
+      new RegExp(`cxn ${escapeRegExp(CXN_VERSION)} \\(fx ${escapeRegExp(FX_VERSION)}\\b`),
+    );
 
     const help = await runCxn(["--help"], {
       cwd: workDir,
@@ -1261,9 +1279,15 @@ describe("cxn Constellation-exclusive harness", () => {
     });
     expect(help.code).toBe(0);
     expect(help.stderr).toBe("");
-    expect(help.stdout).toContain("cxn v0.2.1");
-    expect(help.stdout).toContain("fx v0.0.18");
+    expect(help.stdout).toContain(`cxn v${CXN_VERSION}`);
+    expect(help.stdout).toContain(`fx v${FX_VERSION}`);
     expect(help.stdout).toContain("--profile");
+    // cxn signs in only to Constellation Router, so its help names no vendor
+    // sign-in and shows the grammar `cxn login` and `cxn logout` accept.
+    expect(help.stdout).not.toMatch(/vercel|codex|grok/i);
+    expect(help.stdout).toMatch(/^  login \[--stdin\] +Save a Constellation Router/m);
+    expect(help.stdout).toMatch(/^  logout +Remove the saved Constellation Router/m);
+    expect(help.stdout).not.toContain("--api-key");
 
     const status = await runCxn(["status", "--json"], {
       cwd: workDir,
@@ -1276,8 +1300,8 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(status.code).toBe(0);
     expect(status.stderr).toBe("");
     const parsedStatus = JSON.parse(status.stdout.trim());
-    expect(parsedStatus.cxn_version).toBe("0.2.1");
-    expect(parsedStatus.fx_version).toBe("0.0.18");
+    expect(parsedStatus.cxn_version).toBe(CXN_VERSION);
+    expect(parsedStatus.fx_version).toBe(FX_VERSION);
     expect(parsedStatus.profile).toBe("balanced");
     expect(parsedStatus.router).toBe(router.baseUrl);
     expect(parsedStatus.theme).toBe("constellation-mocha");
@@ -1325,8 +1349,8 @@ describe("cxn Constellation-exclusive harness", () => {
       try {
         await tmux.waitFor(
           (pane) =>
-            pane.includes("cxn v0.2.1") &&
-            pane.includes("fx v0.0.18") &&
+            pane.includes(`cxn v${CXN_VERSION}`) &&
+            pane.includes(`fx v${FX_VERSION}`) &&
             pane.includes("balanced") &&
             pane.includes("Shift+Tab"),
           "Constellation startup banner and status bar",
@@ -1334,8 +1358,8 @@ describe("cxn Constellation-exclusive harness", () => {
 
         const startupAnsi = tmux.captureAnsi();
         const startupText = stripAnsi(startupAnsi);
-        expect(startupText).toContain("cxn v0.2.1");
-        expect(startupText).toContain("fx v0.0.18");
+        expect(startupText).toContain(`cxn v${CXN_VERSION}`);
+        expect(startupText).toContain(`fx v${FX_VERSION}`);
         expect(startupText).toContain("balanced");
         expect(startupText).toContain("Shift+Tab");
         // Catppuccin Mocha Constellation Blue (#89b4fa -> 137;180;250) and Lavender (#b4befe -> 180;190;254).
@@ -1376,15 +1400,15 @@ describe("cxn Constellation-exclusive harness", () => {
           (pane) => {
             if (pane === beforeVersion || pane.includes("/version")) return false;
             const diff = changedLines(beforeVersion, pane);
-            return diff.includes("0.2.1") && diff.includes("0.0.18");
+            return diff.includes(CXN_VERSION) && diff.includes(FX_VERSION);
           },
           "/version dual-version output",
           10_000,
           true,
         );
         const versionDiff = changedLines(beforeVersion, afterVersion);
-        expect(versionDiff).toContain("0.2.1");
-        expect(versionDiff).toContain("0.0.18");
+        expect(versionDiff).toContain(CXN_VERSION);
+        expect(versionDiff).toContain(FX_VERSION);
         expect(afterVersion).not.toContain("Unknown command");
 
         const beforeRefusals = tmux.captureText(true);
@@ -1919,16 +1943,6 @@ describe("cxn upgrade from GitHub releases", () => {
   // the same archive for each, so the test does not branch on the host OS.
   const ASSET_PATTERN = /^cxn-(linux|macos)-(x86_64|aarch64)\.tar\.gz(\.sha256)?$/;
 
-  function cxnRuntimeVersion(): string {
-    const source = readFileSync(
-      resolve(import.meta.dirname, "../../src/constellation/runtime.zig"),
-      "utf8",
-    );
-    const match = source.match(/^pub const version = "([^"]+)";$/m);
-    if (!match) throw new Error("could not read the cxn runtime version");
-    return match[1]!;
-  }
-
   function sha256(bytes: Uint8Array): string {
     return createHash("sha256").update(bytes).digest("hex");
   }
@@ -2048,7 +2062,7 @@ describe("cxn upgrade from GitHub releases", () => {
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout.trim())).toEqual({
       kind: "upgrade",
-      current: cxnRuntimeVersion(),
+      current: CXN_VERSION,
       latest: STUB_VERSION,
       status: "upgraded",
     });
@@ -2125,6 +2139,49 @@ describe("cxn upgrade from GitHub releases", () => {
 
     expect(stub.requests).toEqual([]);
     expect(sha256(readFileSync(bin))).toBe(before);
+  }, TIMEOUT);
+
+  test("cxn upgrade --help and a bad --channel describe only the stable channel", async () => {
+    const { root, bin, cwd, env } = prepareUpgrade();
+    const stub = startGithubReleaseStub(root, { archive: "good" });
+    const runEnv = { ...env, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl };
+
+    const help = await runBinary(bin, ["upgrade", "--help"], { cwd, env: runEnv });
+    expect(help.code).toBe(0);
+    expect(help.stderr).toBe("");
+    expect(help.stdout).toStartWith("cxn upgrade\n");
+    expect(help.stdout).toContain("Upgrade cxn from its GitHub releases");
+    expect(help.stdout).toContain("  cxn upgrade [--channel stable] [--json]\n");
+    expect(help.stdout).not.toMatch(/\bdev\b/);
+    expect(help.stdout).not.toContain("remember");
+
+    const invalid = await runBinary(bin, ["upgrade", "--channel", "nightly"], { cwd, env: runEnv });
+    expect(invalid.code).toBe(2);
+    expect(invalid.stderr).toContain("cxn upgrade: invalid value for --channel: nightly\n");
+    expect(invalid.stderr).not.toContain("fx upgrade:");
+
+    expect(stub.requests).toEqual([]);
+  }, TIMEOUT);
+
+  test("cxn upgrade treats a relative or empty TMPDIR as unset", async () => {
+    for (const tmpdir of ["tmp", ""]) {
+      const { root, bin, cwd, env } = prepareUpgrade();
+      const stub = startGithubReleaseStub(root, { archive: "good" });
+      const result = await runBinary(bin, ["upgrade", "--json"], {
+        cwd,
+        env: { ...env, TMPDIR: tmpdir, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl },
+      });
+      expect(result.stderr).not.toContain("panic");
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout.trim())).toEqual({
+        kind: "upgrade",
+        current: CXN_VERSION,
+        latest: STUB_VERSION,
+        status: "upgraded",
+      });
+      expect(readFileSync(bin, "utf8")).toBe(STUB_SCRIPT);
+    }
   }, TIMEOUT);
 });
 

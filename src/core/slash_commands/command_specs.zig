@@ -5,6 +5,7 @@ const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
 const mod_registry = @import("../mods/registry.zig");
 const constellation_runtime = @import("../../constellation/runtime.zig");
+const constellation_login = @import("../../constellation/login.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -382,8 +383,12 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
     try writeWrappedStyledLine(&out.writer, "  ", "  ", if (cxn_mode) "cxn <command> [...flags] [...args]" else "fx <command> [...flags] [...args]", width, style, .syntax);
 
     try writeSectionHeading(&out.writer, style, "Commands:");
-    for (registry.help_groups, 0..) |group, group_index| {
-        if (group_index > 0) try out.writer.writeByte('\n');
+    var wrote_group = false;
+    for (registry.help_groups) |group| {
+        // Downstream hook (cxn): a group whose rows cxn hides leaves no gap.
+        if (cxn_mode and !groupHasVisibleEntry(registry, group)) continue;
+        if (wrote_group) try out.writer.writeByte('\n');
+        wrote_group = true;
         for (group.entries) |entry| {
             try writeTopLevelHelpEntry(&out.writer, registry, entry, command_usage_width, width, style);
         }
@@ -391,7 +396,7 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
 
     try writeSectionHeading(&out.writer, style, "Flags:");
     for (registry.flags) |flag| {
-        try writeTopLevelFlag(&out.writer, flag, flag_usage_width, width, style);
+        try writeTopLevelFlag(&out.writer, cxnTopLevelFlag(flag), flag_usage_width, width, style);
     }
     try out.writer.writeByte('\n');
 
@@ -426,11 +431,87 @@ const cxn_help_notes = [_][]const u8{
     "Set CXN_THEME=<name> (or use /theme) to pick a theme such as constellation-mocha, catppuccin-latte, fx-dark, or a ~/.fx/themes/<name>.json file.",
 };
 
-/// Downstream hook (cxn): help summaries that name cxn in cxn mode, where the
-/// upstream summary names fx. Null keeps the upstream summary.
-fn cxnTopLevelSummary(kind: ?TopLevelKind) ?[]const u8 {
-    if (kind != .upgrade or !constellation_runtime.isCxnMode()) return null;
-    return "Upgrade cxn from its GitHub releases";
+/// Downstream hook (cxn): the help text a command shows in cxn mode, where the
+/// upstream text names fx or a vendor sign-in that cxn does not accept. Null
+/// fields keep the upstream text.
+const CxnTopLevelText = struct {
+    /// Replaces the command's `usage` on its help page and in usage errors.
+    usage: ?[]const u8 = null,
+    /// Replaces the command's row usage in `cxn --help`.
+    row_usage: ?[]const u8 = null,
+    summary: ?[]const u8 = null,
+    /// Leaves the command's row out of `cxn --help`.
+    hidden: bool = false,
+};
+
+/// `cxn login` and `cxn logout` help come from `src/constellation/login.zig`,
+/// which owns their grammar; the `cxn --help` rows read the same text.
+const cxn_login_usage = helpLineAfter(constellation_login.login_help, "Usage:\n  cxn ");
+const cxn_login_summary = helpLineAfter(constellation_login.login_help, "cxn login\n\n");
+const cxn_logout_usage = helpLineAfter(constellation_login.logout_help, "Usage:\n  cxn ");
+const cxn_logout_summary = helpLineAfter(constellation_login.logout_help, "cxn logout\n\n");
+
+/// The rest of the line in `help` after the first `marker`.
+fn helpLineAfter(comptime help: []const u8, comptime marker: []const u8) []const u8 {
+    comptime {
+        const start = (std.mem.find(u8, help, marker) orelse @compileError("help text has no " ++ marker)) + marker.len;
+        const end = std.mem.findScalarPos(u8, help, start, '\n') orelse help.len;
+        return help[start..end];
+    }
+}
+
+fn cxnTopLevelText(kind: ?TopLevelKind) CxnTopLevelText {
+    const command = kind orelse return .{};
+    if (!constellation_runtime.isCxnMode()) return .{};
+    return switch (command) {
+        .login => .{ .usage = cxn_login_usage, .row_usage = cxn_login_usage, .summary = cxn_login_summary },
+        .logout => .{ .usage = cxn_logout_usage, .row_usage = cxn_logout_usage, .summary = cxn_logout_summary },
+        // `runCxnUpgrade` in cli_surface.zig rejects `--channel dev` and
+        // never saves a channel.
+        .upgrade => .{ .usage = "upgrade [--channel stable] [--json]", .summary = "Upgrade cxn from its GitHub releases" },
+        // Vercel AI Gateway teams and credits: Constellation Router has neither.
+        .teams, .credits => .{ .hidden = true },
+        else => .{},
+    };
+}
+
+/// Downstream hook (cxn): an option whose upstream description is wrong for
+/// cxn, rewritten for the command's help page in cxn mode.
+fn cxnCommandOption(kind: TopLevelKind, opt: OptionDoc) OptionDoc {
+    if (kind != .upgrade or !constellation_runtime.isCxnMode()) return opt;
+    if (!std.mem.startsWith(u8, opt.flag, "--channel ")) return opt;
+    var cxn_opt = opt;
+    cxn_opt.flag = "--channel stable";
+    cxn_opt.description = "Accepts only stable; cxn installs stable releases and saves no channel";
+    return cxn_opt;
+}
+
+/// Downstream hook (cxn): a `cxn --help` flag row whose upstream description
+/// names vendor providers. Every provider slot routes through Constellation
+/// Router in cxn (`src/constellation/bundle.zig` `provider_set_exclusive`).
+fn cxnTopLevelFlag(flag: TopLevelFlag) TopLevelFlag {
+    if (!constellation_runtime.isCxnMode()) return flag;
+    if (!std.mem.eql(u8, flag.usage, "--provider <name>")) return flag;
+    return .{
+        .usage = flag.usage,
+        .description = "Override the model provider for an interactive session; cxn routes every provider through Constellation Router",
+    };
+}
+
+fn topLevelEntryHidden(registry: TopLevelRegistry, entry: TopLevelHelpEntry) bool {
+    const kind = entry.kind orelse return false;
+    return topLevelSpec(registry, kind).hidden_from_top_level_help or cxnTopLevelText(kind).hidden;
+}
+
+fn groupHasVisibleEntry(registry: TopLevelRegistry, group: TopLevelHelpGroup) bool {
+    for (group.entries) |entry| {
+        if (!topLevelEntryHidden(registry, entry)) return true;
+    }
+    return false;
+}
+
+fn topLevelEntryUsage(entry: TopLevelHelpEntry) []const u8 {
+    return cxnTopLevelText(entry.kind).row_usage orelse entry.usage;
 }
 
 pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, kind: TopLevelKind) ![]u8 {
@@ -438,13 +519,17 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    try out.writer.writeAll("fx ");
+    // Downstream hook (cxn): a page cxn rewrites names the cxn binary.
+    const cxn_text = cxnTopLevelText(kind);
+    const binary = if (cxn_text.usage != null) "cxn " else "fx ";
+    try out.writer.writeAll(binary);
     try out.writer.writeAll(spec.help_title orelse spec.token);
     try out.writer.writeAll("\n\n");
-    try out.writer.writeAll(cxnTopLevelSummary(kind) orelse spec.summary);
+    try out.writer.writeAll(cxn_text.summary orelse spec.summary);
     try out.writer.writeAll("\n\nUsage:\n");
-    try out.writer.writeAll("  fx ");
-    try out.writer.writeAll(spec.usage);
+    try out.writer.writeAll("  ");
+    try out.writer.writeAll(binary);
+    try out.writer.writeAll(cxn_text.usage orelse spec.usage);
     try out.writer.writeByte('\n');
 
     if (spec.subcommands.len > 0) {
@@ -454,12 +539,14 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
 
     if (spec.options.len > 0) {
         var flag_width: usize = 0;
-        for (spec.options) |opt| {
+        for (spec.options) |spec_opt| {
+            const opt = cxnCommandOption(kind, spec_opt);
             if (opt.replacement == null and !opt.hidden) flag_width = @max(flag_width, opt.flag.len);
         }
 
         try out.writer.writeAll("\nOptions:\n");
-        for (spec.options) |opt| {
+        for (spec.options) |spec_opt| {
+            const opt = cxnCommandOption(kind, spec_opt);
             if (opt.replacement != null or opt.hidden) continue;
             try out.writer.writeAll("  ");
             try out.writer.writeAll(opt.flag);
@@ -604,7 +691,7 @@ fn helpCatalogSpecMatch(spec: SlashSpec, query: []const u8) ?fuzzy_match.Match {
 const help_field_limit = 16;
 
 pub fn topLevelUsage(registry: TopLevelRegistry, kind: TopLevelKind) []const u8 {
-    return topLevelSpec(registry, kind).usage;
+    return cxnTopLevelText(kind).usage orelse topLevelSpec(registry, kind).usage;
 }
 
 pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]const u8 {
@@ -1547,10 +1634,8 @@ fn maxTopLevelHelpUsageWidth(registry: TopLevelRegistry) usize {
     var width: usize = 0;
     for (registry.help_groups) |group| {
         for (group.entries) |entry| {
-            if (entry.kind) |kind| {
-                if (topLevelSpec(registry, kind).hidden_from_top_level_help) continue;
-            }
-            width = @max(width, entry.usage.len);
+            if (topLevelEntryHidden(registry, entry)) continue;
+            width = @max(width, topLevelEntryUsage(entry).len);
         }
     }
     return width;
@@ -1574,14 +1659,13 @@ fn maxTopLevelResourceLabelWidth(registry: TopLevelRegistry) usize {
 
 fn writeTopLevelHelpEntry(writer: *std.Io.Writer, registry: TopLevelRegistry, entry: TopLevelHelpEntry, usage_width: usize, columns: usize, style: HelpStyle) !void {
     const spaces = "                                                                ";
-    const summary = cxnTopLevelSummary(entry.kind) orelse entry.summary orelse topLevelSpec(registry, entry.kind.?).summary;
-    if (entry.kind) |kind| {
-        if (topLevelSpec(registry, kind).hidden_from_top_level_help) return;
-    }
-    const padding = usage_width - entry.usage.len + 2;
+    const summary = cxnTopLevelText(entry.kind).summary orelse entry.summary orelse topLevelSpec(registry, entry.kind.?).summary;
+    if (topLevelEntryHidden(registry, entry)) return;
+    const usage = topLevelEntryUsage(entry);
+    const padding = usage_width - usage.len + 2;
     var prefix_buf: [128]u8 = undefined;
     var continuation_buf: [96]u8 = undefined;
-    const prefix = try std.mem.print(&prefix_buf, "  {s}{s}{s}{s}", .{ styleStart(style, .syntax), entry.usage, styleEnd(style), spaces[0..padding] });
+    const prefix = try std.mem.print(&prefix_buf, "  {s}{s}{s}{s}", .{ styleStart(style, .syntax), usage, styleEnd(style), spaces[0..padding] });
     const continuation = try std.mem.print(&continuation_buf, "  {s}", .{spaces[0 .. usage_width + 2]});
     try writeWrappedLine(writer, prefix, continuation, summary, columns);
 }
@@ -1803,6 +1887,39 @@ test "cxn top-level help names both versions, cxn usage, and Constellation notes
     try std.testing.expect(std.mem.find(u8, text, "  cxn <command> [...flags] [...args]\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "--profile <balanced|economy|deep|pinned>") != null);
     try std.testing.expect(std.mem.find(u8, text, "CXN_THEME") != null);
+}
+
+test "cxn top-level help shows the cxn login grammar and no vendor sign-in" {
+    constellation_runtime.setCxnMode(true);
+    defer constellation_runtime.setCxnMode(false);
+    const text = try renderTopLevelHelp(std.testing.allocator, testTopLevelRegistry(), 200, "0.0.18");
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("login [--stdin]", cxn_login_usage);
+    try std.testing.expectEqualStrings("logout", cxn_logout_usage);
+    try std.testing.expect(std.mem.find(u8, text, "  login [--stdin]  ") != null);
+    try std.testing.expect(std.mem.find(u8, text, cxn_login_summary) != null);
+    try std.testing.expect(std.mem.find(u8, text, cxn_logout_summary) != null);
+    for ([_][]const u8{ "vercel", "Vercel", "codex", "grok", "--api-key", "credits|balance", "\n\n\n" }) |absent| {
+        try std.testing.expect(std.mem.find(u8, text, absent) == null);
+    }
+}
+
+test "cxn upgrade help and usage offer only the stable channel" {
+    constellation_runtime.setCxnMode(true);
+    defer constellation_runtime.setCxnMode(false);
+    const text = try renderTopLevelCommandHelp(std.testing.allocator, testTopLevelRegistry(), .upgrade);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "cxn upgrade\n\nUpgrade cxn from its GitHub releases\n"));
+    try std.testing.expect(std.mem.find(u8, text, "  cxn upgrade [--channel stable] [--json]\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "dev") == null);
+    try std.testing.expectEqualStrings("upgrade [--channel stable] [--json]", topLevelUsage(testTopLevelRegistry(), .upgrade));
+}
+
+test "fx upgrade help keeps the upstream channel text outside cxn mode" {
+    const text = try renderTopLevelCommandHelp(std.testing.allocator, testTopLevelRegistry(), .upgrade);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "fx upgrade\n"));
+    try std.testing.expect(std.mem.find(u8, text, "--channel <stable|dev>") != null);
 }
 
 test "top-level matcher recognizes help aliases" {
