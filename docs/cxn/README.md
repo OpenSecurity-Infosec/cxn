@@ -1,6 +1,6 @@
 # cxn fork discipline and harness overview
 
-`cxn` (`v0.2.0`) is a downstream distribution of [vercel-labs/fx](https://github.com/vercel-labs/fx), synced to upstream `fx v0.0.18` (`bb1ec8b50`) on Zig `0.17.1`.
+`cxn` (`v0.2.1`) is a downstream distribution of [vercel-labs/fx](https://github.com/vercel-labs/fx), synced to upstream `fx v0.0.18` (`bb1ec8b50`) on Zig `0.17.1`.
 
 Upstream owns the generic agent kernel (loop, tools, permissions, sessions, ACP server, and terminal renderer). `cxn` owns the Constellation-exclusive layer: Constellation Router transport, dynamic catalog discovery, T3 Code ACP integration, harness profiles, bidirectional `signaling-v1` envelopes, and the Constellation terminal shell.
 
@@ -8,7 +8,7 @@ See [../PRDs/PRD-008-constellation-t3-harness.md](../PRDs/PRD-008-constellation-
 
 ## Release baseline and Constellation terminal shell
 
-- **Dual-version baseline:** `cxn v0.2.0` tracks upstream `fx v0.0.18` (`bb1ec8b50`) and requires Zig `0.17.1`. `cxn --version` prints `cxn 0.2.0 (fx 0.0.18)`, `cxn --help` and `/version` surface both versions, and the interactive startup header displays `cxn v0.2.0` alongside `fx v0.0.18`.
+- **Dual-version baseline:** `cxn v0.2.1` tracks upstream `fx v0.0.18` (`bb1ec8b50`) and requires Zig `0.17.1`. `cxn --version` prints `cxn 0.2.1 (fx 0.0.18)`, `cxn --help` and `/version` surface both versions, and the interactive startup header displays `cxn v0.2.1` alongside `fx v0.0.18`.
 - **Catppuccin Mocha and Latte themes:** `cxn` defaults to `constellation-mocha` (Catppuccin Mocha truecolor palette with Constellation Blue `#89b4fa` and Lavender `#b4befe` accents) and provides `constellation-latte` for light terminals alongside upstream `fx-dark` and `fx-light`. Configure themes via `CXN_THEME`, `FX_THEME`, or `~/.fx/settings.json`, or switch live during a session with `/theme <name>`.
 - **Interactive profiles and enriched status:** `/profile` inspects or switches harness profiles (`balanced`, `economy`, `deep`, `pinned`) in-session, matching `--profile <name>` and `CXN_PROFILE`. Both `/status` and `cxn status [--json]` report `cxn_version`, `fx_version`, active `profile`, `router` endpoint, `model`, `auth` source, and active `theme`.
 - **Grok Build-inspired terminal UX:** Direct `cxn` sessions configure upstream `fx`'s terminal shell with `Shift+Tab` mode cycling, `Ctrl+T` reasoning-effort cycling, `Ctrl+X` agent switching, `-c` / `--continue` session continuation, a semantic permission badge, a live routed-model indicator (`auto → <model>`), and a default statusline showing context usage plus workspace and git branch identity. T3 Code remains the multi-thread orchestration layer, and these shell defaults do not revive the archived `PRD-003` through `PRD-007` custom console work.

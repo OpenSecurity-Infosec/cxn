@@ -638,7 +638,7 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(initResp.error).toBeUndefined();
     expect(initResp.result.agentInfo.name).toBe("cxn");
     expect(initResp.result.agentInfo.title).toBe("cxn");
-    expect(initResp.result.agentInfo.version).toBe("0.2.0");
+    expect(initResp.result.agentInfo.version).toBe("0.2.1");
     expect(initResp.result.agentCapabilities.loadSession).toBe(true);
 
     const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
@@ -1251,7 +1251,7 @@ describe("cxn Constellation-exclusive harness", () => {
     });
     expect(ver.code).toBe(0);
     expect(ver.stderr).toBe("");
-    expect(ver.stdout).toContain("cxn 0.2.0");
+    expect(ver.stdout).toContain("cxn 0.2.1");
     expect(ver.stdout).toContain("fx 0.0.18");
     expect(ver.stdout).toMatch(/cxn 0\.2\.0 \(fx 0\.0\.18\b/);
 
@@ -1261,7 +1261,7 @@ describe("cxn Constellation-exclusive harness", () => {
     });
     expect(help.code).toBe(0);
     expect(help.stderr).toBe("");
-    expect(help.stdout).toContain("cxn v0.2.0");
+    expect(help.stdout).toContain("cxn v0.2.1");
     expect(help.stdout).toContain("fx v0.0.18");
     expect(help.stdout).toContain("--profile");
 
@@ -1276,7 +1276,7 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(status.code).toBe(0);
     expect(status.stderr).toBe("");
     const parsedStatus = JSON.parse(status.stdout.trim());
-    expect(parsedStatus.cxn_version).toBe("0.2.0");
+    expect(parsedStatus.cxn_version).toBe("0.2.1");
     expect(parsedStatus.fx_version).toBe("0.0.18");
     expect(parsedStatus.profile).toBe("balanced");
     expect(parsedStatus.router).toBe(router.baseUrl);
@@ -1325,7 +1325,7 @@ describe("cxn Constellation-exclusive harness", () => {
       try {
         await tmux.waitFor(
           (pane) =>
-            pane.includes("cxn v0.2.0") &&
+            pane.includes("cxn v0.2.1") &&
             pane.includes("fx v0.0.18") &&
             pane.includes("balanced") &&
             pane.includes("Shift+Tab"),
@@ -1334,7 +1334,7 @@ describe("cxn Constellation-exclusive harness", () => {
 
         const startupAnsi = tmux.captureAnsi();
         const startupText = stripAnsi(startupAnsi);
-        expect(startupText).toContain("cxn v0.2.0");
+        expect(startupText).toContain("cxn v0.2.1");
         expect(startupText).toContain("fx v0.0.18");
         expect(startupText).toContain("balanced");
         expect(startupText).toContain("Shift+Tab");
@@ -1376,14 +1376,14 @@ describe("cxn Constellation-exclusive harness", () => {
           (pane) => {
             if (pane === beforeVersion || pane.includes("/version")) return false;
             const diff = changedLines(beforeVersion, pane);
-            return diff.includes("0.2.0") && diff.includes("0.0.18");
+            return diff.includes("0.2.1") && diff.includes("0.0.18");
           },
           "/version dual-version output",
           10_000,
           true,
         );
         const versionDiff = changedLines(beforeVersion, afterVersion);
-        expect(versionDiff).toContain("0.2.0");
+        expect(versionDiff).toContain("0.2.1");
         expect(versionDiff).toContain("0.0.18");
         expect(afterVersion).not.toContain("Unknown command");
 

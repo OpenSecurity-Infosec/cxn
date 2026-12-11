@@ -4,7 +4,7 @@ const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.2.0";
+pub const version = "0.2.1";
 pub const default_base_url = "https://infer.cxn.sh/api/v1";
 pub const default_model = "constellation/auto";
 pub const default_review_model = "constellation/auto";
