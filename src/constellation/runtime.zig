@@ -294,10 +294,12 @@ fn nonEmptyEnv(name: []const u8) ?[]const u8 {
 /// the most recent Constellation turn. Call `deinit` on owned values.
 pub const RouteTelemetry = struct {
     route_model: ?[]u8 = null,
+    route_provider: ?[]u8 = null,
     route_path: ?[]u8 = null,
     route_label: ?[]u8 = null,
     route_effort: ?[]u8 = null,
     route_classify: ?[]u8 = null,
+    refusal_stage: ?[]u8 = null,
     media_dropped: ?[]u8 = null,
     media_translated: ?[]u8 = null,
     seat_pressure: ?[]u8 = null,
@@ -311,10 +313,12 @@ pub const RouteTelemetry = struct {
 
     pub fn hasAny(self: RouteTelemetry) bool {
         return self.route_model != null or
+            self.route_provider != null or
             self.route_path != null or
             self.route_label != null or
             self.route_effort != null or
             self.route_classify != null or
+            self.refusal_stage != null or
             self.media_dropped != null or
             self.media_translated != null or
             self.seat_pressure != null or
@@ -331,10 +335,12 @@ pub const RouteTelemetry = struct {
         var copy: RouteTelemetry = .{};
         errdefer copy.deinit(alloc);
         if (self.route_model) |v| copy.route_model = try alloc.dupe(u8, v);
+        if (self.route_provider) |v| copy.route_provider = try alloc.dupe(u8, v);
         if (self.route_path) |v| copy.route_path = try alloc.dupe(u8, v);
         if (self.route_label) |v| copy.route_label = try alloc.dupe(u8, v);
         if (self.route_effort) |v| copy.route_effort = try alloc.dupe(u8, v);
         if (self.route_classify) |v| copy.route_classify = try alloc.dupe(u8, v);
+        if (self.refusal_stage) |v| copy.refusal_stage = try alloc.dupe(u8, v);
         if (self.media_dropped) |v| copy.media_dropped = try alloc.dupe(u8, v);
         if (self.media_translated) |v| copy.media_translated = try alloc.dupe(u8, v);
         if (self.seat_pressure) |v| copy.seat_pressure = try alloc.dupe(u8, v);
@@ -350,10 +356,12 @@ pub const RouteTelemetry = struct {
 
     pub fn deinit(self: *RouteTelemetry, alloc: Allocator) void {
         if (self.route_model) |v| alloc.free(v);
+        if (self.route_provider) |v| alloc.free(v);
         if (self.route_path) |v| alloc.free(v);
         if (self.route_label) |v| alloc.free(v);
         if (self.route_effort) |v| alloc.free(v);
         if (self.route_classify) |v| alloc.free(v);
+        if (self.refusal_stage) |v| alloc.free(v);
         if (self.media_dropped) |v| alloc.free(v);
         if (self.media_translated) |v| alloc.free(v);
         if (self.seat_pressure) |v| alloc.free(v);
@@ -378,6 +386,8 @@ pub const RouteTelemetry = struct {
     pub fn recordHeader(self: *RouteTelemetry, alloc: Allocator, name: []const u8, value: []const u8) !void {
         const target: ?*?[]u8 = if (std.ascii.eqlIgnoreCase(name, "x-constellation-route-model"))
             &self.route_model
+        else if (std.ascii.eqlIgnoreCase(name, "x-constellation-route-provider"))
+            &self.route_provider
         else if (std.ascii.eqlIgnoreCase(name, "x-constellation-route-path"))
             &self.route_path
         else if (std.ascii.eqlIgnoreCase(name, "x-constellation-route-label"))
@@ -386,6 +396,8 @@ pub const RouteTelemetry = struct {
             &self.route_effort
         else if (std.ascii.eqlIgnoreCase(name, "x-constellation-route-classify"))
             &self.route_classify
+        else if (std.ascii.eqlIgnoreCase(name, "x-constellation-refusal-stage"))
+            &self.refusal_stage
         else if (std.ascii.eqlIgnoreCase(name, "x-constellation-media-dropped"))
             &self.media_dropped
         else if (std.ascii.eqlIgnoreCase(name, "x-constellation-media-translated"))

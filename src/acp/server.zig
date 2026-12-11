@@ -56,6 +56,7 @@ const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const constellation_catalog = @import("../constellation/catalog.zig");
 const constellation_profiles = @import("../constellation/profiles.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_error_handlers = @import("../constellation/error_handlers/error_handlers.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("libfx_steering.zig");
@@ -4162,6 +4163,49 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 commitActiveSessionModel(alloc, session, next_profile.default_model) catch {};
             }
         }
+    } else if (!host_target.is_wasm and std.mem.eql(u8, config_id, "handle_refusals")) {
+        if (!constellation_runtime.isCxnMode()) {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Refusal handling requires Constellation mode",
+            });
+        }
+        if (std.ascii.eqlIgnoreCase(value, "on") or std.ascii.eqlIgnoreCase(value, "true")) {
+            constellation_error_handlers.config.setHandleRefusals(true);
+        } else if (std.ascii.eqlIgnoreCase(value, "off") or std.ascii.eqlIgnoreCase(value, "false")) {
+            constellation_error_handlers.config.setHandleRefusals(false);
+        } else if (constellation_error_handlers.policy.RefusalPolicy.parse(value)) |parsed_policy| {
+            constellation_error_handlers.config.setRefusalPolicy(parsed_policy);
+        } else {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid handle_refusals value (expected on, off, detect, prune, rewrite, fallback, or full)",
+            });
+        }
+    } else if (!host_target.is_wasm and std.mem.eql(u8, config_id, "evaluator_model")) {
+        if (!constellation_runtime.isCxnMode()) {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Secondary evaluator model requires Constellation mode",
+            });
+        }
+        constellation_error_handlers.config.setEvaluatorModel(value) catch
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid evaluator_model value",
+            });
+    } else if (!host_target.is_wasm and std.mem.eql(u8, config_id, "fallback_models")) {
+        if (!constellation_runtime.isCxnMode()) {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Fallback models require Constellation mode",
+            });
+        }
+        constellation_error_handlers.config.setFallbackModelsCsv(value) catch
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid fallback_models list",
+            });
     } else {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,

@@ -415,7 +415,8 @@ pub fn writeSessionInfoUpdateWithConstellationMeta(
     w: *std.Io.Writer,
     title: []const u8,
     updated_at: []const u8,
-    telemetry: constellation_runtime.RouteTelemetry,
+    telemetry: ?constellation_runtime.RouteTelemetry,
+    recovery_json: ?[]const u8,
 ) !void {
     try w.writeAll("{\"sessionUpdate\":\"session_info_update\",\"title\":");
     try writeJsonStr(title, w);
@@ -423,29 +424,41 @@ pub fn writeSessionInfoUpdateWithConstellationMeta(
     try writeJsonStr(updated_at, w);
     try w.writeAll(",\"_meta\":{\"constellation\":{");
     var first = true;
-    inline for (.{
-        .{ "routeModel", telemetry.route_model },
-        .{ "routePath", telemetry.route_path },
-        .{ "routeLabel", telemetry.route_label },
-        .{ "routeEffort", telemetry.route_effort },
-        .{ "routeClassify", telemetry.route_classify },
-        .{ "mediaDropped", telemetry.media_dropped },
-        .{ "mediaTranslated", telemetry.media_translated },
-        .{ "seatPressure", telemetry.seat_pressure },
-        .{ "contextWindow", telemetry.context_window },
-        .{ "signalAccepted", telemetry.signal_accepted },
-        .{ "profile", telemetry.profile },
-        .{ "phase", telemetry.phase },
-        .{ "taskClass", telemetry.task_class },
-        .{ "complexity", telemetry.complexity },
-        .{ "reasoningNeed", telemetry.reasoning_need },
-    }) |field| {
-        if (field[1]) |value| {
+    if (telemetry) |t| {
+        inline for (.{
+            .{ "routeModel", t.route_model },
+            .{ "routeProvider", t.route_provider },
+            .{ "routePath", t.route_path },
+            .{ "routeLabel", t.route_label },
+            .{ "routeEffort", t.route_effort },
+            .{ "routeClassify", t.route_classify },
+            .{ "mediaDropped", t.media_dropped },
+            .{ "mediaTranslated", t.media_translated },
+            .{ "seatPressure", t.seat_pressure },
+            .{ "contextWindow", t.context_window },
+            .{ "signalAccepted", t.signal_accepted },
+            .{ "refusalStage", t.refusal_stage },
+            .{ "profile", t.profile },
+            .{ "phase", t.phase },
+            .{ "taskClass", t.task_class },
+            .{ "complexity", t.complexity },
+            .{ "reasoningNeed", t.reasoning_need },
+        }) |field| {
+            if (field[1]) |value| {
+                if (!first) try w.writeByte(',');
+                first = false;
+                try writeJsonStr(field[0], w);
+                try w.writeByte(':');
+                try writeJsonStr(value, w);
+            }
+        }
+    }
+    if (recovery_json) |rec| {
+        if (rec.len > 0) {
             if (!first) try w.writeByte(',');
             first = false;
-            try writeJsonStr(field[0], w);
-            try w.writeByte(':');
-            try writeJsonStr(value, w);
+            try w.writeAll("\"recovery\":");
+            try w.writeAll(rec);
         }
     }
     try w.writeAll("}}}");
@@ -679,4 +692,26 @@ test "model recovery info update wraps the shared report and is clearable" {
     out.writer.end = 0;
     try writeModelRecoveryInfoUpdate(&out.writer, null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"modelResponseRecovery\":null") != null);
+}
+
+test "writeSessionInfoUpdateWithConstellationMeta embeds recovery telemetry" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var route_model = "grok-4".*;
+    var route_provider = "xai".*;
+    try writeSessionInfoUpdateWithConstellationMeta(
+        &out.writer,
+        "Demo",
+        "2026-04-20T00:00:00Z",
+        .{ .route_model = &route_model, .route_provider = &route_provider },
+        "{\"recovered\":true,\"strategy\":\"multi_provider_fallback\"}",
+    );
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    const cxn_meta = parsed.value.object.get("_meta").?.object.get("constellation").?.object;
+    try std.testing.expectEqualStrings("grok-4", cxn_meta.get("routeModel").?.string);
+    try std.testing.expectEqualStrings("xai", cxn_meta.get("routeProvider").?.string);
+    try std.testing.expect(cxn_meta.get("recovery").?.object.get("recovered").?.bool);
+    try std.testing.expectEqualStrings("multi_provider_fallback", cxn_meta.get("recovery").?.object.get("strategy").?.string);
 }

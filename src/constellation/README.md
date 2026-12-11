@@ -25,6 +25,12 @@ src/constellation/
                            and `signal_version: 1` JSON envelope serializer
   permission_reviewer.zig  Constellation-exclusive `auto`-mode security reviewer
   bundle.zig               Exclusive Constellation `provider_set.Set` and `gateway_provider`
+  error_handlers/          Extensible error-handling and safety refusal recovery subsystem
+                           (VTable `ErrorHandler` registry, secondary model roles, hybrid
+                           deterministic + LLM refusal classifier, Top-10 context attribution,
+                           pair-preserving surgical pruning, non-destructive session overlay,
+                           compliant prompt rewriting, multi-provider parallel fallback + judge,
+                           `/refusals` slash command, CLI flags, and ACP recovery telemetry)
 ```
 
 ## Current Stage

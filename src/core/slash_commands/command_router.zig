@@ -45,9 +45,10 @@ pub const ParsedCommand = union(enum) {
     workspace: []const u8,
     shell: []const u8,
     version,
-    // Downstream hook (cxn): Constellation harness profile and theme commands.
+    // Downstream hook (cxn): Constellation harness profile, theme, and refusal-handling commands.
     profile: []const u8,
     theme: []const u8,
+    refusals: []const u8,
     unknown,
 };
 
@@ -95,6 +96,7 @@ pub const CommandHandlers = struct {
     show_version: *const fn (ctx: *anyopaque) anyerror!void,
     handle_profile: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_theme: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_refusals: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
 
@@ -146,6 +148,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .version => .version,
         .profile => .{ .profile = payload },
         .theme => .{ .theme = payload },
+        .refusals => .{ .refusals = payload },
     };
 }
 
@@ -214,6 +217,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .version => try handlers.show_version(handlers.ctx),
         .profile => |rest| try handlers.handle_profile(handlers.ctx, rest),
         .theme => |rest| try handlers.handle_theme(handlers.ctx, rest),
+        .refusals => |rest| try handlers.handle_refusals(handlers.ctx, rest),
         .unknown => try handlers.unknown(handlers.ctx, cmd),
     }
 }
@@ -340,6 +344,14 @@ test "parse extracts profile and theme command payloads" {
     }
     switch (parse(testSlashRegistry(), "/theme catppuccin-mocha")) {
         .theme => |rest| try std.testing.expectEqualStrings("catppuccin-mocha", rest),
+        else => return error.TestExpectedEqual,
+    }
+    switch (parse(testSlashRegistry(), "/refusals policy full")) {
+        .refusals => |rest| try std.testing.expectEqualStrings("policy full", rest),
+        else => return error.TestExpectedEqual,
+    }
+    switch (parse(testSlashRegistry(), "/refusals")) {
+        .refusals => |rest| try std.testing.expectEqualStrings("", rest),
         else => return error.TestExpectedEqual,
     }
 }
@@ -574,6 +586,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .show_version = unexpectedNoPayload,
         .handle_profile = unexpectedPayload,
         .handle_theme = unexpectedPayload,
+        .handle_refusals = unexpectedPayload,
         .unknown = unexpectedPayload,
     };
 }

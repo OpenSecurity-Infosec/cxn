@@ -68,9 +68,13 @@ pub const SignalEnvelope = struct {
     tool_calls_in_turn: usize = 0,
     recent_tool_error: bool = false,
     allow_mid_turn_route_change: bool = true,
+    subturn_purpose: ?[]const u8 = null,
+    exclude_models: []const []const u8 = &.{},
+    exclude_providers: []const []const u8 = &.{},
 };
 
 var router_supports_body_signaling = std.atomic.Value(bool).init(false);
+var router_supports_refusal_codes = std.atomic.Value(bool).init(false);
 
 pub fn setRouterSupportsBodySignaling(supported: bool) void {
     router_supports_body_signaling.store(supported, .seq_cst);
@@ -78,6 +82,14 @@ pub fn setRouterSupportsBodySignaling(supported: bool) void {
 
 pub fn routerSupportsBodySignaling() bool {
     return router_supports_body_signaling.load(.seq_cst);
+}
+
+pub fn setRouterSupportsRefusalCodes(supported: bool) void {
+    router_supports_refusal_codes.store(supported, .seq_cst);
+}
+
+pub fn routerSupportsRefusalCodes() bool {
+    return router_supports_refusal_codes.load(.seq_cst);
 }
 
 pub fn resolveMode() Mode {
@@ -272,6 +284,28 @@ pub fn writeEnvelopeField(
     try writer.print(",\"allow_mid_turn_route_change\":{s}", .{
         if (envelope.allow_mid_turn_route_change) "true" else "false",
     });
+    if (envelope.subturn_purpose) |purpose| if (purpose.len > 0) {
+        try writer.writeAll(",\"subturn_purpose\":");
+        try std.json.Stringify.value(purpose, .{}, writer);
+    };
+    if (envelope.exclude_models.len > 0) {
+        try writer.writeAll(",\"exclude_models\":[");
+        const count = @min(envelope.exclude_models.len, 8);
+        for (envelope.exclude_models[0..count], 0..) |m, idx| {
+            if (idx > 0) try writer.writeByte(',');
+            try std.json.Stringify.value(m, .{}, writer);
+        }
+        try writer.writeByte(']');
+    }
+    if (envelope.exclude_providers.len > 0) {
+        try writer.writeAll(",\"exclude_providers\":[");
+        const count = @min(envelope.exclude_providers.len, 8);
+        for (envelope.exclude_providers[0..count], 0..) |p, idx| {
+            if (idx > 0) try writer.writeByte(',');
+            try std.json.Stringify.value(p, .{}, writer);
+        }
+        try writer.writeByte(']');
+    }
 
     if (flags.workflow_hint or flags.reasoning_advisory or flags.context_telemetry) {
         try writer.writeAll(",\"advisory\":{");

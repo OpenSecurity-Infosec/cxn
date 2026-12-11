@@ -36,6 +36,7 @@ OWNED_PREFIXES=(
   "src/constellation_tests.zig"
   "tests/e2e/constellation-harness.test.ts"
   "tests/e2e/cxn-console.test.ts"
+  "tests/tla/constellation_recovery/"
   "docs/"
   ".github/PULL_REQUEST_TEMPLATE.md"
   ".github/workflows/upstream-sync.yml"

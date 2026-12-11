@@ -49,6 +49,7 @@ const shared_theme = @import("../shared/theme.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const constellation_runtime = @import("../../constellation/runtime.zig");
 const constellation_profiles = @import("../../constellation/profiles.zig");
+const constellation_error_handlers = @import("../../constellation/error_handlers/error_handlers.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
@@ -337,6 +338,7 @@ pub fn Handlers(comptime App: type) type {
                 .show_version = commandShowVersion,
                 .handle_profile = commandHandleProfile,
                 .handle_theme = commandHandleTheme,
+                .handle_refusals = commandHandleRefusals,
                 .unknown = commandUnknown,
             };
         }
@@ -1580,6 +1582,41 @@ pub fn Handlers(comptime App: type) type {
                 }
             }
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Downstream hook (cxn): `/refusals` controls Constellation safety
+        /// refusal recovery, secondary models, and inspection of the last report.
+        fn commandHandleRefusals(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (!constellation_runtime.isCxnMode()) {
+                try app.writeDomainNotice(.{
+                    .topic = "refusals",
+                    .tone = .warning,
+                    .body = "Refusal handling requires Constellation mode. Run cxn, or set CXN_MODE=1.",
+                }, true);
+                return;
+            }
+            const session_id: ?[]const u8 = if (comptime agents.hasAgentField(App, "session_persistence"))
+                app_session_runtime.Runtime(App).activeSessionId(agents.screenAgentOf(app))
+            else
+                null;
+            var outcome = try constellation_error_handlers.slash.executeSlashCommand(
+                app.alloc,
+                rest,
+                session_id,
+            );
+            defer outcome.deinit(app.alloc);
+            const tone: types.NoticeTone = switch (outcome.tone) {
+                .neutral => .neutral,
+                .warning => .warning,
+                .@"error" => .@"error",
+            };
+            try app.writeDomainNotice(.{
+                .topic = "refusals",
+                .tone = tone,
+                .body = outcome.body,
+            }, true);
+            if (outcome.refresh_footer) app.shell.render_requests.request(.footer);
         }
 
         /// Bare `/theme` names the active theme and the choices;

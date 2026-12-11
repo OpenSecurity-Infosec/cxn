@@ -4,6 +4,7 @@ const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("../gateway/client.zig");
 const responses_protocol = @import("../gateway/responses_protocol.zig");
@@ -26,6 +27,61 @@ const max_tool_arguments_bytes: usize = 4 * 1024 * 1024;
 const max_provider_state_bytes: usize = 4 * 1024 * 1024;
 const transfer_buffer_bytes: usize = 256 * 1024;
 const connect_timeout_ms: i64 = 30_000;
+const max_capture_reasoning_bytes: usize = 16 * 1024;
+const max_capture_content_bytes: usize = 16 * 1024;
+const max_capture_refusal_bytes: usize = 8 * 1024;
+const max_capture_error_bytes: usize = 8 * 1024;
+
+pub const BuildOptions = struct {
+    session_id: ?[]const u8 = null,
+    subturn_purpose: ?[]const u8 = null,
+    exclude_models: []const []const u8 = &.{},
+    exclude_providers: []const []const u8 = &.{},
+    strip_provider_state: bool = false,
+};
+
+pub const AttemptCapture = struct {
+    http_status: ?std.http.Status = null,
+    route_telemetry: runtime.RouteTelemetry = .{},
+    error_body: ?[]u8 = null,
+    saw_refusal_part: bool = false,
+    refusal_text: std.ArrayList(u8) = .empty,
+    sse_error_code: ?[]u8 = null,
+    sse_error_message: ?[]u8 = null,
+    incomplete_reason: ?[]u8 = null,
+    pre_error_reasoning: std.ArrayList(u8) = .empty,
+    pre_error_content: std.ArrayList(u8) = .empty,
+    saw_tool_start: bool = false,
+
+    pub fn deinit(self: *AttemptCapture, alloc: Allocator) void {
+        self.route_telemetry.deinit(alloc);
+        if (self.error_body) |v| alloc.free(v);
+        self.refusal_text.deinit(alloc);
+        if (self.sse_error_code) |v| alloc.free(v);
+        if (self.sse_error_message) |v| alloc.free(v);
+        if (self.incomplete_reason) |v| alloc.free(v);
+        self.pre_error_reasoning.deinit(alloc);
+        self.pre_error_content.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn appendBounded(list: *std.ArrayList(u8), alloc: Allocator, chunk: []const u8, limit: usize) void {
+        if (chunk.len == 0 or list.items.len >= limit) return;
+        const remaining = limit - list.items.len;
+        const take = @min(chunk.len, remaining);
+        list.appendSlice(alloc, chunk[0..take]) catch {};
+    }
+};
+
+pub const StreamOptions = struct {
+    subturn_purpose: ?[]const u8 = null,
+    exclude_models: []const []const u8 = &.{},
+    exclude_providers: []const []const u8 = &.{},
+    strip_provider_state: bool = false,
+    suppress_route_telemetry_store: bool = false,
+    capture: ?*AttemptCapture = null,
+    capture_alloc: ?Allocator = null,
+};
 
 const StreamLimits = struct {
     aggregate_bytes: usize = max_sse_aggregate_bytes,
@@ -76,6 +132,14 @@ pub fn buildRequestWithSession(
     request: stream_provider.RequestData,
     session_id: ?[]const u8,
 ) ![]u8 {
+    return buildRequestWithOptions(alloc, request, .{ .session_id = session_id });
+}
+
+pub fn buildRequestWithOptions(
+    alloc: Allocator,
+    request: stream_provider.RequestData,
+    options: BuildOptions,
+) ![]u8 {
     try request.validatePrompt();
     const model = runtime.normalizeRequestedModel(request.model);
     try validateModel(model);
@@ -99,6 +163,17 @@ pub fn buildRequestWithSession(
 
     const active_profile = profiles.activeProfile();
 
+    var stripped_messages: ?[]types.ChatMessage = null;
+    defer if (stripped_messages) |buf| alloc.free(buf);
+    const input_messages: []const types.ChatMessage = if (options.strip_provider_state) blk: {
+        const copy = try alloc.dupe(types.ChatMessage, request.messages);
+        for (copy) |*msg| {
+            msg.provider_replay = null;
+        }
+        stripped_messages = copy;
+        break :blk copy;
+    } else request.messages;
+
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
@@ -107,7 +182,7 @@ pub fn buildRequestWithSession(
     try writer.writeAll(",\"store\":false,\"stream\":true,\"instructions\":");
     try std.json.Stringify.value(instructions.written(), .{}, writer);
     try writer.writeAll(",\"input\":[");
-    try writeResponsesInput(writer, alloc, request.messages, request.verified_images, budget);
+    try writeResponsesInput(writer, alloc, input_messages, request.verified_images, budget);
     try writer.writeByte(']');
 
     const tool_count = try responses_protocol.writeTools(writer, alloc, request.tools);
@@ -134,8 +209,14 @@ pub fn buildRequestWithSession(
         }
     }
 
-    if (signaling.shouldEmitBodyEnvelope(active_profile)) {
-        const envelope = signaling.analyze(request, active_profile, session_id, 200_000);
+    const force_envelope = options.subturn_purpose != null or
+        options.exclude_models.len > 0 or
+        options.exclude_providers.len > 0;
+    if (signaling.shouldEmitBodyEnvelope(active_profile) or (force_envelope and signaling.routerSupportsBodySignaling())) {
+        var envelope = signaling.analyze(request, active_profile, options.session_id, 200_000);
+        envelope.subturn_purpose = options.subturn_purpose;
+        envelope.exclude_models = options.exclude_models;
+        envelope.exclude_providers = options.exclude_providers;
         try signaling.writeEnvelopeField(writer, envelope, active_profile.signaling);
     }
 
@@ -177,22 +258,42 @@ fn streamCompletion(
     alloc: Allocator,
     request: stream_provider.ModelRequest,
 ) !stream_provider.Result {
+    return streamCompletionWithOptions(alloc, request, .{});
+}
+
+pub fn streamCompletionWithOptions(
+    alloc: Allocator,
+    request: stream_provider.ModelRequest,
+    options: StreamOptions,
+) !stream_provider.Result {
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
     const normalized_model = runtime.normalizeRequestedModel(request.model);
     try validateModel(normalized_model);
     const active_profile = profiles.activeProfile();
+    const has_custom_build = options.subturn_purpose != null or
+        options.exclude_models.len > 0 or
+        options.exclude_providers.len > 0 or
+        options.strip_provider_state;
     const use_prepared = request.prepared_request_body != null and
+        !has_custom_build and
         !signaling.shouldEmitBodyEnvelope(active_profile);
     const payload = if (use_prepared)
         request.prepared_request_body.?
     else
-        try buildRequestWithSession(alloc, request.data(), request.session_id);
+        try buildRequestWithOptions(alloc, request.data(), .{
+            .session_id = request.session_id,
+            .subturn_purpose = options.subturn_purpose,
+            .exclude_models = options.exclude_models,
+            .exclude_providers = options.exclude_providers,
+            .strip_provider_state = options.strip_provider_state,
+        });
     defer if (!use_prepared) alloc.free(payload);
 
     var operation = PreparedStreamOperation{
         .alloc = alloc,
         .request = request,
         .payload = payload,
+        .options = options,
     };
     return (if (request.deadline) |deadline|
         gateway_client.runBoundedHttpOperation(
@@ -214,9 +315,10 @@ const PreparedStreamOperation = struct {
     alloc: Allocator,
     request: stream_provider.ModelRequest,
     payload: []const u8,
+    options: StreamOptions = .{},
 
     pub fn run(self: *@This()) !stream_provider.Result {
-        return streamPrepared(self.alloc, self.request, self.payload);
+        return streamPreparedWithOptions(self.alloc, self.request, self.payload, self.options);
     }
 };
 
@@ -274,6 +376,15 @@ pub fn streamPrepared(
     request: stream_provider.ModelRequest,
     payload: []const u8,
 ) !stream_provider.Result {
+    return streamPreparedWithOptions(alloc, request, payload, .{});
+}
+
+pub fn streamPreparedWithOptions(
+    alloc: Allocator,
+    request: stream_provider.ModelRequest,
+    payload: []const u8,
+    options: StreamOptions,
+) !stream_provider.Result {
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
     const auth_header = try buildAuthHeader(alloc, request.credential);
     defer if (auth_header) |value| secret.zeroAndFree(alloc, value);
@@ -285,7 +396,7 @@ pub fn streamPrepared(
     const active_profile = profiles.activeProfile();
     const envelope = signaling.analyze(request.data(), active_profile, request.session_id, 200_000);
 
-    var extra_headers_buf: [14]std.http.Header = undefined;
+    var extra_headers_buf: [16]std.http.Header = undefined;
     var extra_count: usize = 0;
     extra_headers_buf[extra_count] = .{ .name = "accept", .value = "text/event-stream" };
     extra_count += 1;
@@ -293,6 +404,10 @@ pub fn streamPrepared(
     extra_count += 1;
     extra_headers_buf[extra_count] = .{ .name = "x-constellation-client-id", .value = runtime.client_header_value };
     extra_count += 1;
+    if (options.subturn_purpose) |purpose| if (purpose.len > 0) {
+        extra_headers_buf[extra_count] = .{ .name = "x-constellation-subturn", .value = purpose };
+        extra_count += 1;
+    };
     if (request.session_id) |session_id| if (session_id.len > 0) {
         extra_headers_buf[extra_count] = .{ .name = "session-id", .value = session_id };
         extra_count += 1;
@@ -366,6 +481,18 @@ pub fn streamPrepared(
     var head_buffer: [16 * 1024]u8 = undefined;
     var response = http_request.receiveHead(&head_buffer) catch |err| return watch.failure(err);
     if (watch.commitHead()) |err| return err;
+
+    const capture_alloc = options.capture_alloc orelse alloc;
+    var telemetry = collectRouteTelemetry(alloc, &response.head);
+    defer telemetry.deinit(alloc);
+    if (options.capture) |cap| {
+        cap.http_status = response.head.status;
+        if (telemetry.hasAny()) {
+            cap.route_telemetry.deinit(capture_alloc);
+            cap.route_telemetry = telemetry.clone(capture_alloc) catch .{};
+        }
+    }
+
     if (response.head.status != .ok) {
         const retry_after = parseRetryAfterHeader(&response.head);
         var transfer: [16 * 1024]u8 = undefined;
@@ -374,16 +501,23 @@ pub fn streamPrepared(
             error.StreamTooLong => try alloc.dupe(u8, "Constellation Router error response exceeded the local limit"),
             else => return err,
         };
+        if (options.capture) |cap| {
+            const bounded_len = @min(body.len, max_capture_error_bytes);
+            if (capture_alloc.dupe(u8, body[0..bounded_len])) |masked| {
+                if (request.credential.secret()) |cred| text_utils.maskLiteral(masked, cred);
+                if (cap.error_body) |old| capture_alloc.free(old);
+                cap.error_body = masked;
+            } else |_| {}
+        }
         return .{ .failed = .{
             .kind = failureKind(response.head.status),
             .detail = body,
             .retry_after_seconds = retry_after,
+            .http_status = response.head.status,
             .ownership = .owned,
         } };
     }
 
-    var telemetry = collectRouteTelemetry(alloc, &response.head);
-    defer telemetry.deinit(alloc);
     if (signaling.shouldEmitHeaders(active_profile)) {
         runtime.RouteTelemetry.recordField(&telemetry.profile, alloc, active_profile.name) catch {};
         if (active_profile.signaling.step_phase) {
@@ -398,7 +532,13 @@ pub fn streamPrepared(
         }
     }
     if (telemetry.hasAny()) {
-        runtime.storeRouteTelemetry(request.session_id, telemetry);
+        if (options.capture) |cap| {
+            cap.route_telemetry.deinit(capture_alloc);
+            cap.route_telemetry = telemetry.clone(capture_alloc) catch .{};
+        }
+        if (!options.suppress_route_telemetry_store) {
+            runtime.storeRouteTelemetry(request.session_id, telemetry);
+        }
         debug_trace.eventf(
             "constellation",
             "route_decision",
@@ -420,20 +560,27 @@ pub fn streamPrepared(
 
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     const reader = response.reader(&transfer_buffer);
-    var events = request.events;
+    var bridge_ctx = CaptureEventBridge{
+        .upstream = request.events,
+        .capture = options.capture,
+        .capture_alloc = capture_alloc,
+    };
     const completion = consumeSse(
         alloc,
         reader,
-        &events,
-        EventBridge.content,
-        EventBridge.toolStart,
-        EventBridge.reasoning,
-        EventBridge.toolInput,
+        &bridge_ctx,
+        CaptureEventBridge.content,
+        CaptureEventBridge.toolStart,
+        CaptureEventBridge.reasoning,
+        CaptureEventBridge.toolInput,
         request.cancel_flag,
         request.content_capture_limit,
         .{},
         watch.progress(),
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        options.capture,
+        capture_alloc,
+        request.credential.secret(),
     ) catch |err| return watch.failure(err);
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
@@ -493,21 +640,33 @@ fn parseRetryAfterHeader(head: *const std.http.Client.Response.Head) ?u64 {
     return null;
 }
 
-const EventBridge = struct {
-    fn sink(raw: *anyopaque) *stream_provider.EventSink {
+const CaptureEventBridge = struct {
+    upstream: stream_provider.EventSink,
+    capture: ?*AttemptCapture = null,
+    capture_alloc: Allocator,
+
+    fn selfOf(raw: *anyopaque) *CaptureEventBridge {
         return @ptrCast(@alignCast(raw));
     }
 
     fn content(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .content_delta = chunk });
+        const self = selfOf(raw);
+        if (self.capture) |cap| {
+            AttemptCapture.appendBounded(&cap.pre_error_content, self.capture_alloc, chunk, max_capture_content_bytes);
+        }
+        self.upstream.emit(.{ .content_delta = chunk });
     }
 
     fn reasoning(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .reasoning_delta = chunk });
+        const self = selfOf(raw);
+        if (self.capture) |cap| {
+            AttemptCapture.appendBounded(&cap.pre_error_reasoning, self.capture_alloc, chunk, max_capture_reasoning_bytes);
+        }
+        self.upstream.emit(.{ .reasoning_delta = chunk });
     }
 
     fn toolInput(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .tool_input_delta = chunk });
+        selfOf(raw).upstream.emit(.{ .tool_input_delta = chunk });
     }
 
     fn toolStart(
@@ -517,7 +676,9 @@ const EventBridge = struct {
         label: ?[]const u8,
         arguments_json: ?[]const u8,
     ) void {
-        sink(raw).emit(.{ .tool_started = .{
+        const self = selfOf(raw);
+        if (self.capture) |cap| cap.saw_tool_start = true;
+        self.upstream.emit(.{ .tool_started = .{
             .id = id,
             .name = name,
             .label = label,
@@ -611,6 +772,9 @@ fn consumeSse(
     limits: StreamLimits,
     progress: ?sse_stream.Progress,
     conversation: tool_call_ids.Conversation,
+    capture: ?*AttemptCapture,
+    capture_alloc: Allocator,
+    credential: ?[]const u8,
 ) !types.ModelCompletion {
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
@@ -633,6 +797,9 @@ fn consumeSse(
     };
     while (sse.next(alloc, reader, cancel_flag) catch |err| return mapReducerError(err)) |json_text| {
         if (std.mem.eql(u8, json_text, "[DONE]")) break;
+        if (capture) |cap| {
+            observeSseFrame(capture_alloc, cap, json_text, credential);
+        }
         if (reducer.applyJson(
             alloc,
             json_text,
@@ -644,6 +811,119 @@ fn consumeSse(
     }
     return reducer.finish(alloc, cancel_flag, stream_limits) catch |err|
         return mapReducerError(err);
+}
+
+fn observeSseFrame(
+    alloc: Allocator,
+    cap: *AttemptCapture,
+    json_text: []const u8,
+    credential: ?[]const u8,
+) void {
+    const interesting = std.mem.find(u8, json_text, "refusal") != null or
+        std.mem.find(u8, json_text, "response.failed") != null or
+        std.mem.find(u8, json_text, "response.incomplete") != null or
+        std.mem.find(u8, json_text, "incomplete_details") != null or
+        std.mem.find(u8, json_text, "\"error\"") != null;
+    if (!interesting) return;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const obj = parsed.value.object;
+    const event_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+
+    if (std.mem.eql(u8, event_type, "response.refusal.delta")) {
+        cap.saw_refusal_part = true;
+        if (obj.get("delta")) |v| if (v == .string) {
+            AttemptCapture.appendBounded(&cap.refusal_text, alloc, v.string, max_capture_refusal_bytes);
+        };
+        return;
+    }
+    if (std.mem.eql(u8, event_type, "response.refusal.done")) {
+        cap.saw_refusal_part = true;
+        if (cap.refusal_text.items.len == 0) {
+            if (obj.get("refusal")) |v| if (v == .string) {
+                AttemptCapture.appendBounded(&cap.refusal_text, alloc, v.string, max_capture_refusal_bytes);
+            };
+        }
+        return;
+    }
+    if (std.mem.eql(u8, event_type, "response.content_part.done")) {
+        if (obj.get("part")) |part| if (part == .object) {
+            if (part.object.get("type")) |t| if (t == .string and std.mem.eql(u8, t.string, "refusal")) {
+                cap.saw_refusal_part = true;
+                if (cap.refusal_text.items.len == 0) {
+                    if (part.object.get("refusal")) |r| if (r == .string) {
+                        AttemptCapture.appendBounded(&cap.refusal_text, alloc, r.string, max_capture_refusal_bytes);
+                    };
+                }
+            };
+        };
+        return;
+    }
+    if (std.mem.eql(u8, event_type, "error")) {
+        captureErrorObject(alloc, cap, obj, credential);
+        if (obj.get("error")) |nested| if (nested == .object) {
+            captureErrorObject(alloc, cap, nested.object, credential);
+        };
+        return;
+    }
+    if (obj.get("response")) |resp| if (resp == .object) {
+        if (resp.object.get("incomplete_details")) |details| if (details == .object) {
+            if (details.object.get("reason")) |reason| if (reason == .string and reason.string.len > 0) {
+                setMaskedSlot(alloc, &cap.incomplete_reason, reason.string, credential);
+            };
+        };
+        if (resp.object.get("error")) |err_val| if (err_val == .object) {
+            captureErrorObject(alloc, cap, err_val.object, credential);
+        };
+        if (resp.object.get("output")) |output| if (output == .array) {
+            for (output.array.items) |item| {
+                if (item != .object) continue;
+                const content = item.object.get("content") orelse continue;
+                if (content != .array) continue;
+                for (content.array.items) |part| {
+                    if (part != .object) continue;
+                    const pt = part.object.get("type") orelse continue;
+                    if (pt == .string and std.mem.eql(u8, pt.string, "refusal")) {
+                        cap.saw_refusal_part = true;
+                        if (cap.refusal_text.items.len == 0) {
+                            if (part.object.get("refusal")) |r| if (r == .string) {
+                                AttemptCapture.appendBounded(&cap.refusal_text, alloc, r.string, max_capture_refusal_bytes);
+                            };
+                        }
+                    }
+                }
+            }
+        };
+    };
+}
+
+fn captureErrorObject(
+    alloc: Allocator,
+    cap: *AttemptCapture,
+    obj: std.json.ObjectMap,
+    credential: ?[]const u8,
+) void {
+    if (obj.get("code")) |v| if (v == .string and v.string.len > 0) {
+        setMaskedSlot(alloc, &cap.sse_error_code, v.string, credential);
+    };
+    if (obj.get("message")) |v| if (v == .string and v.string.len > 0) {
+        setMaskedSlot(alloc, &cap.sse_error_message, v.string, credential);
+    };
+}
+
+fn setMaskedSlot(
+    alloc: Allocator,
+    slot: *?[]u8,
+    raw: []const u8,
+    credential: ?[]const u8,
+) void {
+    const take = @min(raw.len, max_capture_error_bytes);
+    const copy = alloc.dupe(u8, raw[0..take]) catch return;
+    if (credential) |cred| text_utils.maskLiteral(copy, cred);
+    if (slot.*) |old| alloc.free(old);
+    slot.* = copy;
 }
 
 fn mapReducerError(err: anyerror) anyerror {

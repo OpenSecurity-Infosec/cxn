@@ -125,11 +125,13 @@ fn fetchLiveCatalog(
         return .{ .failed = model_catalog.failureForHttpStatus(response.status) };
     }
     signaling.setRouterSupportsBodySignaling(response.supports_signaling_v1);
+    signaling.setRouterSupportsRefusalCodes(response.supports_refusal_codes_v1);
 
     const catalog = parseCatalog(alloc, response.body) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failed = .{ .category = .malformed_response, .http_status = .ok } };
     };
+    storeProcessCatalogSnapshot(base_url, catalog.items);
     const raw_body = response.body;
     const supports_signaling_v1 = response.supports_signaling_v1;
     response_owned = false;
@@ -181,6 +183,7 @@ const FetchResponse = struct {
     status: std.http.Status,
     body: []u8,
     supports_signaling_v1: bool = false,
+    supports_refusal_codes_v1: bool = false,
 
     pub fn deinit(self: *FetchResponse, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.body);
@@ -225,12 +228,16 @@ const FetchOperation = struct {
         var head_buffer: [16 * 1024]u8 = undefined;
         var response = try http_request.receiveHead(&head_buffer);
         var supports_signaling_v1 = false;
+        var supports_refusal_codes_v1 = false;
         var header_it = response.head.iterateHeaders();
         while (header_it.next()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "x-constellation-capabilities") and
-                std.ascii.findIgnoreCase(header.value, "signaling-v1") != null)
-            {
-                supports_signaling_v1 = true;
+            if (std.ascii.eqlIgnoreCase(header.name, "x-constellation-capabilities")) {
+                if (std.ascii.findIgnoreCase(header.value, "signaling-v1") != null) {
+                    supports_signaling_v1 = true;
+                }
+                if (std.ascii.findIgnoreCase(header.value, "refusal-codes-v1") != null) {
+                    supports_refusal_codes_v1 = true;
+                }
             }
         }
 
@@ -244,6 +251,7 @@ const FetchOperation = struct {
             .status = response.head.status,
             .body = body,
             .supports_signaling_v1 = supports_signaling_v1,
+            .supports_refusal_codes_v1 = supports_refusal_codes_v1,
         };
     }
 };
@@ -373,6 +381,127 @@ pub fn cloneCatalogEntries(
         });
     }
     return cloned;
+}
+
+pub const KnownModel = struct {
+    id: []u8,
+    has_tool_use: bool = true,
+    has_vision: bool = false,
+    has_reasoning: bool = false,
+
+    pub fn deinit(self: *KnownModel, alloc: Allocator) void {
+        alloc.free(self.id);
+        self.* = undefined;
+    }
+};
+
+pub fn freeKnownModels(alloc: Allocator, list: *std.ArrayList(KnownModel)) void {
+    for (list.items) |*item| item.deinit(alloc);
+    list.deinit(alloc);
+}
+
+const ProcessCatalogSnapshot = struct {
+    base_url: ?[]u8 = null,
+    models: std.ArrayList(KnownModel) = .empty,
+
+    fn deinit(self: *ProcessCatalogSnapshot, alloc: Allocator) void {
+        if (self.base_url) |url| alloc.free(url);
+        freeKnownModels(alloc, &self.models);
+        self.* = .{};
+    }
+};
+
+var process_catalog_mutex: std.Io.Mutex = .init;
+var process_catalog: ProcessCatalogSnapshot = .{};
+
+pub fn storeProcessCatalogSnapshot(base_url: []const u8, entries: []const model_catalog.ModelCatalogEntry) void {
+    const alloc = std.heap.page_allocator;
+    const normalized = runtime.normalizeBaseUrl(base_url);
+    const url_copy = alloc.dupe(u8, normalized) catch return;
+    var models: std.ArrayList(KnownModel) = .empty;
+    errdefer {
+        alloc.free(url_copy);
+        freeKnownModels(alloc, &models);
+    }
+    models.ensureTotalCapacity(alloc, entries.len) catch {
+        alloc.free(url_copy);
+        return;
+    };
+    for (entries) |entry| {
+        const id_copy = alloc.dupe(u8, entry.id) catch {
+            alloc.free(url_copy);
+            freeKnownModels(alloc, &models);
+            return;
+        };
+        models.appendAssumeCapacity(.{
+            .id = id_copy,
+            .has_tool_use = entry.has_tool_use,
+            .has_vision = entry.has_vision,
+            .has_reasoning = entry.has_reasoning,
+        });
+    }
+
+    const io = io_mod.getIo();
+    process_catalog_mutex.lockUncancelable(io);
+    defer process_catalog_mutex.unlock(io);
+    process_catalog.deinit(alloc);
+    process_catalog = .{
+        .base_url = url_copy,
+        .models = models,
+    };
+}
+
+pub fn clearProcessCatalogSnapshot() void {
+    const io = io_mod.getIo();
+    process_catalog_mutex.lockUncancelable(io);
+    defer process_catalog_mutex.unlock(io);
+    process_catalog.deinit(std.heap.page_allocator);
+}
+
+/// Non-blocking snapshot of known Constellation Router models for `base_url`:
+/// checks the live in-memory process snapshot first, then falls back to disk cache.
+pub fn snapshotKnownModels(
+    alloc: Allocator,
+    base_url: []const u8,
+) Allocator.Error!std.ArrayList(KnownModel) {
+    const normalized = runtime.normalizeBaseUrl(base_url);
+    var out: std.ArrayList(KnownModel) = .empty;
+    errdefer freeKnownModels(alloc, &out);
+
+    {
+        const io = io_mod.getIo();
+        process_catalog_mutex.lockUncancelable(io);
+        defer process_catalog_mutex.unlock(io);
+        if (process_catalog.base_url) |cached_url| {
+            if (std.mem.eql(u8, cached_url, normalized) and process_catalog.models.items.len > 0) {
+                try out.ensureTotalCapacity(alloc, process_catalog.models.items.len);
+                for (process_catalog.models.items) |item| {
+                    out.appendAssumeCapacity(.{
+                        .id = try alloc.dupe(u8, item.id),
+                        .has_tool_use = item.has_tool_use,
+                        .has_vision = item.has_vision,
+                        .has_reasoning = item.has_reasoning,
+                    });
+                }
+                return out;
+            }
+        }
+    }
+
+    if (loadDiskCache(alloc, null, normalized)) |cached_val| {
+        var cached = cached_val;
+        defer cached.deinit(alloc);
+        try out.ensureTotalCapacity(alloc, cached.catalog.items.len);
+        for (cached.catalog.items) |entry| {
+            out.appendAssumeCapacity(.{
+                .id = try alloc.dupe(u8, entry.id),
+                .has_tool_use = entry.has_tool_use,
+                .has_vision = entry.has_vision,
+                .has_reasoning = entry.has_reasoning,
+            });
+        }
+    }
+    return out;
 }
 
 pub const CachedCatalog = struct {

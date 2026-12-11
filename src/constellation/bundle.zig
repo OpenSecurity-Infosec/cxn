@@ -10,6 +10,7 @@ const types = @import("../core/shared/types.zig");
 const runtime = @import("runtime.zig");
 const transport = @import("transport.zig");
 const catalog = @import("catalog.zig");
+const error_handlers = @import("error_handlers/error_handlers.zig");
 const permission_reviewer = @import("permission_reviewer.zig");
 
 pub const presentation = provider_catalog.Entry{
@@ -75,7 +76,7 @@ pub const provider_bundle = provider_set.Bundle{
     .presentation = &presentation,
     .auth_strategy = null,
     .fallback_model_capabilities_fn = fallbackModelCapabilities,
-    .agent_stream = transport.agent_stream_provider,
+    .agent_stream = error_handlers.agent_stream_provider,
     .cli_model_catalog = catalog.cli_model_catalog_provider,
     .model_catalog = catalog.model_catalog_provider,
     .permission_reviewer = permission_reviewer.provider,

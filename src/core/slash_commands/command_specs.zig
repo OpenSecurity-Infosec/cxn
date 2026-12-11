@@ -77,9 +77,10 @@ pub const SlashKind = enum {
     workspace,
     shell,
     version,
-    // Downstream hook (cxn): Constellation harness profile and theme commands.
+    // Downstream hook (cxn): Constellation harness profile, theme, and refusal-handling commands.
     profile,
     theme,
+    refusals,
 };
 
 pub const OptionDoc = struct {
@@ -421,6 +422,7 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
 const cxn_help_notes = [_][]const u8{
     "Constellation: cxn routes every request through Constellation Router (CXN_ROUTER_URL overrides the default https://infer.cxn.sh/api/v1).",
     "Use --profile <balanced|economy|deep|pinned> (or CXN_PROFILE) to choose the harness profile, and /profile to switch it in a session.",
+    "Use --handle-refusals, --refusal-policy <off|detect|prune|rewrite|fallback|full>, --evaluator-model <model>, --fallback-models <csv>, or /refusals to enable safety refusal detection and recovery.",
     "Set CXN_THEME=<name> (or use /theme) to pick a theme such as constellation-mocha, catppuccin-latte, fx-dark, or a ~/.fx/themes/<name>.json file.",
 };
 
@@ -897,6 +899,24 @@ const cxn_arg_tables = [_]CxnArgTable{
         "/theme dark",
         "/theme light",
         "/theme auto",
+    } },
+    .{ .command = "/refusals", .completions = &.{
+        "/refusals on",
+        "/refusals off",
+        "/refusals policy full",
+        "/refusals policy prune",
+        "/refusals policy rewrite",
+        "/refusals policy fallback",
+        "/refusals policy detect",
+        "/refusals evaluator",
+        "/refusals fallbacks",
+        "/refusals mode parallel",
+        "/refusals mode sequential",
+        "/refusals stream staged",
+        "/refusals stream buffered",
+        "/refusals last",
+        "/refusals clear",
+        "/refusals save",
     } },
 };
 
@@ -2048,8 +2068,8 @@ test "slash completion categories follow canonical entries" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    // Downstream (cxn): `/profile` and `/theme` add two entries, one under Appearance.
-    try std.testing.expectEqual(@as(usize, 42), helpCatalogCount(registry, ""));
+    // Downstream (cxn): `/profile`, `/theme`, and `/refusals` add three entries, one under Appearance.
+    try std.testing.expectEqual(@as(usize, 43), helpCatalogCount(registry, ""));
     try std.testing.expectEqualStrings("/help", helpCatalogSpecAt(registry, "", 0).?.command);
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
@@ -2200,6 +2220,12 @@ test "slash completions include Constellation profile and theme arguments" {
     try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(registry, "/theme catppuccin"));
     try std.testing.expectEqualStrings("fx-light", nthSlashCompletionLabel(registry, "/theme fx-", 1).?);
     try std.testing.expect(nthSlashCompletionDescription(registry, "/theme ", 0) == null);
+
+    const refusal_registry: SlashRegistry = .{ .commands = &.{
+        .{ .kind = .refusals, .command = "/refusals", .has_args = true, .accepts_payload = true },
+    } };
+    try std.testing.expect(slashCompletionCount(refusal_registry, "/refusals ") >= 10);
+    try std.testing.expectEqualStrings("/refusals policy full", nthSlashCompletion(refusal_registry, "/refusals policy f", 0).?);
 }
 
 test "slash completion prefix normalizes leading whitespace and preserves argument queries" {

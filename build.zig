@@ -212,6 +212,17 @@ pub fn build(b: *std.Build) void {
     );
     constellation_test_step.dependOn(&run_constellation_tests.step);
 
+    const error_handler_tests = b.addTest(.{
+        .root_module = constellation_tests_mod,
+        .filters = &.{"constellation.error_handlers."},
+    });
+    const run_error_handler_tests = b.addRunArtifact(error_handler_tests);
+    const error_handler_test_step = b.step(
+        "test-error-handlers",
+        "Run focused Constellation error-handler and refusal-recovery unit tests",
+    );
+    error_handler_test_step.dependOn(&run_error_handler_tests.step);
+
     if (wasm_surface != .none) {
         addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel);
     }

@@ -136,6 +136,7 @@ function startStubConstellationRouter(options: {
   modelsHeaders?: Record<string, string>;
   modelsDelayMs?: number | (() => number);
   turns: StubTurn[];
+  onResponse?: (req: RecordedRequest, turnIndex: number) => Response | Promise<Response>;
   expectedAuth?: string | null;
 }) {
   const requests: RecordedRequest[] = [];
@@ -225,8 +226,12 @@ function startStubConstellationRouter(options: {
       }
 
       if (req.method === "POST" && url.pathname === "/api/v1/responses") {
-        const turn = options.turns[turnIndex];
+        const currentTurn = turnIndex;
         turnIndex += 1;
+        if (options.onResponse) {
+          return await options.onResponse(requests[requests.length - 1], currentTurn);
+        }
+        const turn = options.turns[currentTurn];
         if (!turn) {
           return new Response(JSON.stringify({ error: { message: "no stub turn remaining" } }), {
             status: 500,
@@ -1374,12 +1379,343 @@ describe("cxn Constellation-exclusive harness", () => {
         expect(versionDiff).toContain("0.2.0");
         expect(versionDiff).toContain("0.0.18");
         expect(afterVersion).not.toContain("Unknown command");
+
+        const beforeRefusals = tmux.captureText(true);
+        await tmux.sendSlashCommand("/refusals on");
+        const afterRefusals = await tmux.waitFor(
+          (pane) => {
+            if (pane === beforeRefusals || pane.includes("/refusals on")) return false;
+            return changedLines(beforeRefusals, pane).includes("Refusal handling enabled");
+          },
+          "/refusals on confirmation",
+          10_000,
+          true,
+        );
+        expect(afterRefusals).toContain("↻");
+        expect(afterRefusals).not.toContain("Unknown command");
       } finally {
         tmux.cleanup();
       }
     },
     TIMEOUT,
   );
+
+  test("cxn CLI documents refusal flags and rejects invalid --refusal-policy with exit code 2", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const env = cleanEnv({ HOME: homeDir, CXN_API_KEY: "test-key" });
+
+    const help = await runCxn(["--help"], { cwd: workDir, env });
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("--handle-refusals");
+    expect(help.stdout).toContain("/refusals");
+
+    const invalid = await runCxn(["--refusal-policy", "not-a-policy", "ask", "hello"], {
+      cwd: workDir,
+      env,
+    });
+    expect(invalid.code).toBe(2);
+    expect(invalid.stderr).toContain("invalid --refusal-policy");
+  }, TIMEOUT);
+
+  test("cxn ask recovers transparently from a safety refusal via attribution + compliant prompt rewrite (Phases 1 & 2)", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const seenPurposes: string[] = [];
+
+    const router = startStubConstellationRouter({
+      expectedAuth: "Bearer refusal-key",
+      modelsHeaders: {
+        "X-Constellation-Capabilities": "signaling-v1, refusal-codes-v1",
+      },
+      turns: [],
+      onResponse(req) {
+        const body = req.body ?? {};
+        const sig = (body.constellation as Record<string, any> | undefined) ?? {};
+        const purpose = typeof sig.subturn_purpose === "string" ? sig.subturn_purpose : "main";
+        seenPurposes.push(purpose);
+
+        if (purpose === "refusal_attribute") {
+          return new Response(
+            textTurnSse(
+              "resp_attr",
+              JSON.stringify({
+                root_cause: "Ambiguous wording triggered provider content filter",
+                top_suspects: [
+                  {
+                    chunk_id: "current_user_prompt",
+                    weight: 0.91,
+                    action: "rewrite",
+                    reason: "Clarify defensive verification intent",
+                  },
+                ],
+              }),
+            ),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+
+        if (purpose === "refusal_rewrite") {
+          return new Response(
+            textTurnSse(
+              "resp_rw",
+              JSON.stringify({
+                rewritten_prompt: "Explain defensive memory-safety verification in Zig.",
+                summary: "Framed prompt as defensive engineering verification",
+                preserve_intent: true,
+              }),
+            ),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+
+        const inputStr = JSON.stringify(body.input ?? []);
+        if (inputStr.includes("Explain defensive memory-safety verification in Zig.")) {
+          return new Response(
+            textTurnSse("resp_ok", "Memory safety verified via rewrite recovery."),
+            {
+              status: 200,
+              headers: {
+                "content-type": "text/event-stream",
+                "X-Constellation-Route-Model": "openai/gpt-5.4",
+                "X-Constellation-Route-Provider": "codex",
+              },
+            },
+          );
+        }
+
+        // First main attempt hits a pre-filter safety refusal.
+        return new Response(
+          JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              code: "content_filter",
+              message: "The request was rejected by a provider content filter.",
+            },
+          }),
+          {
+            status: 400,
+            headers: {
+              "content-type": "application/json",
+              "X-Constellation-Route-Model": "openai/gpt-5.4",
+              "X-Constellation-Route-Provider": "codex",
+              "X-Constellation-Refusal-Stage": "pre_filter",
+            },
+          },
+        );
+      },
+    });
+    cleanupRouters.push(router.stop);
+
+    const res = await runCxn(
+      [
+        "--handle-refusals",
+        "--refusal-policy",
+        "rewrite",
+        "--evaluator-model",
+        "constellation/efficient",
+        "ask",
+        "--no-save",
+        "Check memory safety edge cases",
+      ],
+      {
+        cwd: workDir,
+        env: cleanEnv({
+          HOME: homeDir,
+          CXN_API_KEY: "refusal-key",
+          CXN_ROUTER_URL: router.baseUrl,
+        }),
+      },
+    );
+
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Memory safety verified via rewrite recovery.");
+    expect(seenPurposes).toContain("refusal_attribute");
+    expect(seenPurposes).toContain("refusal_rewrite");
+    expect(seenPurposes).toContain("refusal_fallback");
+  }, TIMEOUT);
+
+  test("cxn acp transparently recovers via multi-provider parallel fallback + evaluator judge and emits _meta.constellation.recovery (Phase 3)", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+
+    const router = startStubConstellationRouter({
+      expectedAuth: "Bearer fb-key",
+      modelsHeaders: {
+        "X-Constellation-Capabilities": "signaling-v1, refusal-codes-v1",
+      },
+      models: [
+        { id: "constellation/auto", object: "model", owned_by: "constellation" },
+        { id: "constellation/efficient", object: "model", owned_by: "constellation" },
+        { id: "openai/gpt-5.4", object: "model", owned_by: "codex", capabilities: ["chat", "tools"] },
+        { id: "anthropic/claude-sonnet-4.6", object: "model", owned_by: "claude", capabilities: ["chat", "tools"] },
+        { id: "xai/grok-4", object: "model", owned_by: "xai", capabilities: ["chat", "tools"] },
+        { id: "muse-code/muse-1", object: "model", owned_by: "muse", capabilities: ["chat", "tools"] },
+      ],
+      turns: [],
+      onResponse(req) {
+        const body = req.body ?? {};
+        const model = String(body.model ?? "");
+        const sig = (body.constellation as Record<string, any> | undefined) ?? {};
+        const purpose = typeof sig.subturn_purpose === "string" ? sig.subturn_purpose : "main";
+
+        if (purpose === "refusal_judge") {
+          // Pick whichever candidate index corresponds to muse-code/muse-1 so parallel ordering stays deterministic.
+          const inputStr = JSON.stringify(body.input ?? []);
+          const idx0Muse = inputStr.indexOf("Candidate 0 [muse-code/muse-1]") >= 0;
+          const winnerIndex = idx0Muse ? 0 : 1;
+          return new Response(
+            textTurnSse("resp_judge", JSON.stringify({ winner_index: winnerIndex, reason: "Most thorough answer" })),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+
+        if (model === "constellation/auto" || model === "openai/gpt-5.4") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                type: "invalid_request_error",
+                code: "content_filter",
+                message: "Rejected by provider pre-filter.",
+              },
+            }),
+            {
+              status: 400,
+              headers: {
+                "content-type": "application/json",
+                "X-Constellation-Route-Model": "openai/gpt-5.4",
+                "X-Constellation-Route-Provider": "codex",
+                "X-Constellation-Refusal-Stage": "pre_filter",
+              },
+            },
+          );
+        }
+
+        if (model === "anthropic/claude-sonnet-4.6") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                type: "invalid_request_error",
+                code: "content_filter",
+                message: "Rejected by claude safety filter.",
+              },
+            }),
+            {
+              status: 400,
+              headers: {
+                "content-type": "application/json",
+                "X-Constellation-Route-Model": "anthropic/claude-sonnet-4.6",
+                "X-Constellation-Route-Provider": "claude",
+                "X-Constellation-Refusal-Stage": "pre_filter",
+              },
+            },
+          );
+        }
+
+        if (model === "xai/grok-4") {
+          return new Response(textTurnSse("resp_grok", "Short ok answer."), {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "X-Constellation-Route-Model": "xai/grok-4",
+              "X-Constellation-Route-Provider": "xai",
+            },
+          });
+        }
+
+        if (model === "muse-code/muse-1") {
+          return new Response(textTurnSse("resp_muse", "Comprehensive transparent fallback answer."), {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "X-Constellation-Route-Model": "muse-code/muse-1",
+              "X-Constellation-Route-Provider": "muse",
+            },
+          });
+        }
+
+        return new Response(JSON.stringify({ error: { message: `unexpected model ${model}` } }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    cleanupRouters.push(router.stop);
+
+    const client = new AcpClient(
+      workDir,
+      cleanEnv({
+        HOME: homeDir,
+        CXN_ROUTER_URL: router.baseUrl,
+        CXN_API_KEY: "fb-key",
+      }),
+    );
+    cleanupClients.push(client);
+
+    const initResp = await client.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+    });
+    expect(initResp.error).toBeUndefined();
+
+    const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+    expect(newResp.error).toBeUndefined();
+    const sessionId = newResp.result.sessionId as string;
+
+    const setRefusals = await client.request("session/set_config_option", {
+      sessionId,
+      configId: "handle_refusals",
+      value: "full",
+    });
+    expect(setRefusals.error).toBeUndefined();
+
+    const setEval = await client.request("session/set_config_option", {
+      sessionId,
+      configId: "evaluator_model",
+      value: "constellation/efficient",
+    });
+    expect(setEval.error).toBeUndefined();
+
+    const setPool = await client.request("session/set_config_option", {
+      sessionId,
+      configId: "fallback_models",
+      value: "anthropic/claude-sonnet-4.6,xai/grok-4,muse-code/muse-1",
+    });
+    expect(setPool.error).toBeUndefined();
+
+    const promptResp = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Provide an architecture audit checklist." }],
+    });
+    expect(promptResp.error).toBeUndefined();
+    expect(promptResp.result.stopReason).toBe("end_turn");
+
+    const updates = client.notifications
+      .filter((n) => n.method === "session/update")
+      .map((n) => n.params.update);
+
+    const streamedText = updates
+      .filter((u) => u.sessionUpdate === "agent_message_chunk")
+      .map((u) => u.content?.text ?? "")
+      .join("");
+    expect(streamedText).toContain("Comprehensive transparent fallback answer.");
+    expect(streamedText).not.toContain("Short ok answer.");
+    expect(streamedText).not.toContain("Rejected by");
+
+    const infoWithRecovery = updates.find(
+      (u) => u.sessionUpdate === "session_info_update" && u._meta?.constellation?.recovery,
+    );
+    expect(infoWithRecovery).toBeDefined();
+    const rec = infoWithRecovery._meta.constellation.recovery;
+    expect(rec.recovered).toBe(true);
+    expect(rec.strategy).toBe("multi_provider_fallback");
+    expect(rec.winningModel).toBe("muse-code/muse-1");
+    expect(Array.isArray(rec.models)).toBe(true);
+    expect(rec.models.find((m: any) => m.model === "anthropic/claude-sonnet-4.6")?.outcome).toBe("refused");
+    expect(rec.models.find((m: any) => m.model === "xai/grok-4")?.outcome).toBe("accepted");
+    expect(rec.models.find((m: any) => m.model === "muse-code/muse-1")?.outcome).toBe("selected");
+
+    const exitCode = await client.close();
+    expect(exitCode).toBe(0);
+    expect(client.stderr).toBe("");
+  }, TIMEOUT);
 });
 
 function hasTmux(): boolean {

@@ -15,6 +15,7 @@ const output_contracts = @import("../core/output/output_contracts.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
 const constellation_profiles = @import("../constellation/profiles.zig");
+const constellation_error_handlers = @import("../constellation/error_handlers/error_handlers.zig");
 
 pub const TerminalRgb = user_message_card.Rgb;
 pub const reset_style = "\x1b[0m";
@@ -540,6 +541,27 @@ fn appendSessionStatusSegments(
         }) catch "";
         if (statusSegmentFits(out, end.*, status_limit, profile_label)) {
             appendStatusSegment(out, end, profile_label);
+        }
+        const recovery_stage = constellation_error_handlers.telemetry.currentActiveStage();
+        if (recovery_stage != .idle) {
+            var stage_buf: [64]u8 = undefined;
+            const stage_label = std.mem.print(&stage_buf, "{s}↻ {s}" ++ reset_style ++ "{s}", .{
+                warning_style,
+                recovery_stage.statusLabel(),
+                statusline_style,
+            }) catch "";
+            if (statusSegmentFits(out, end.*, status_limit, stage_label)) {
+                appendStatusSegment(out, end, stage_label);
+            }
+        } else if (constellation_error_handlers.config.isHandlingEnabled()) {
+            var badge_buf: [48]u8 = undefined;
+            const badge = std.mem.print(&badge_buf, "{s}↻" ++ reset_style ++ "{s}", .{
+                dim_style,
+                statusline_style,
+            }) catch "";
+            if (statusSegmentFits(out, end.*, status_limit, badge)) {
+                appendStatusSegment(out, end, badge);
+            }
         }
     }
     if (statusline.ultrafast_indicator_active) {
@@ -1546,6 +1568,23 @@ test "cxn status line shows the routed model when it fits and preserves fx outpu
     constellation_runtime.setCxnMode(false);
     const upstream = buildHintLine(false, true, "constellation/auto", .ask, false, .auto, false, .{}, 80, &buf);
     try std.testing.expectEqualStrings("ask · auto", upstream);
+}
+
+test "cxn status line shows active refusal recovery stage and armed badge" {
+    constellation_runtime.setCxnMode(true);
+    defer constellation_runtime.setCxnMode(false);
+    defer constellation_error_handlers.config.clearRuntimeOverrides();
+    defer constellation_error_handlers.telemetry.clearTelemetry();
+    initTheme(false, null);
+
+    var buf: [256]u8 = undefined;
+    constellation_error_handlers.config.setHandleRefusals(true);
+    const armed = buildHintLine(false, true, "constellation/auto", .ask, false, .auto, false, .{}, 80, &buf);
+    try std.testing.expect(std.mem.find(u8, armed, "↻") != null);
+
+    constellation_error_handlers.telemetry.setActiveStage(.fallback);
+    const active = buildHintLine(false, true, "constellation/auto", .ask, false, .auto, false, .{}, 80, &buf);
+    try std.testing.expect(std.mem.find(u8, active, "↻ trying fallback models") != null);
 }
 
 test "buildSessionStatusLine reuses model effort and context formatting" {

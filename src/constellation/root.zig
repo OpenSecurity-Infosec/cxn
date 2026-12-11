@@ -6,6 +6,7 @@ pub const signaling = @import("signaling.zig");
 pub const transport = @import("transport.zig");
 pub const catalog = @import("catalog.zig");
 pub const permission_reviewer = @import("permission_reviewer.zig");
+pub const error_handlers = @import("error_handlers/error_handlers.zig");
 pub const bundle = @import("bundle.zig");
 pub const provider = @import("provider.zig");
 pub const commands = @import("commands.zig");
@@ -27,6 +28,7 @@ test {
     _ = transport;
     _ = catalog;
     _ = permission_reviewer;
+    _ = error_handlers;
     _ = bundle;
     _ = provider;
     _ = commands;

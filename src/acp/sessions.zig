@@ -46,6 +46,7 @@ const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const constellation_profiles = @import("../constellation/profiles.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_error_handlers = @import("../constellation/error_handlers/error_handlers.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
 else
@@ -2073,14 +2074,27 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
     try writeJsonStr(active.session_id, &out.writer);
     try out.writer.writeAll(",\"update\":");
     if (constellation_runtime.isCxnMode()) {
-        if (try constellation_runtime.takeRouteTelemetry(alloc, active.session_id)) |telemetry| {
-            var owned_telemetry = telemetry;
-            defer owned_telemetry.deinit(alloc);
+        var owned_telemetry = try constellation_runtime.takeRouteTelemetry(alloc, active.session_id);
+        defer if (owned_telemetry) |*t| t.deinit(alloc);
+        var recovery_json: ?[]u8 = null;
+        defer if (recovery_json) |j| alloc.free(j);
+        if (comptime !host_target.is_wasm) {
+            if (try constellation_error_handlers.telemetry.takeAcpPendingReport(alloc, active.session_id)) |report| {
+                var owned_report = report;
+                defer owned_report.deinit(alloc);
+                var rec_out: std.Io.Writer.Allocating = .init(alloc);
+                defer rec_out.deinit();
+                try owned_report.writeAcpMetaJson(&rec_out.writer);
+                recovery_json = try rec_out.toOwnedSlice();
+            }
+        }
+        if (owned_telemetry != null or recovery_json != null) {
             try acp_types.writeSessionInfoUpdateWithConstellationMeta(
                 &out.writer,
                 metadata.title,
                 updated_at,
                 owned_telemetry,
+                recovery_json,
             );
         } else {
             try acp_types.writeSessionInfoUpdate(&out.writer, metadata.title, updated_at);
