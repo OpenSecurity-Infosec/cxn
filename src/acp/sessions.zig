@@ -46,6 +46,7 @@ const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const constellation_profiles = @import("../constellation/profiles.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_acp_auth = @import("../constellation/acp_auth.zig");
 const constellation_error_handlers = @import("../constellation/error_handlers/error_handlers.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -897,9 +898,10 @@ fn handleRestoreSession(
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err != error.ProviderCredentialUnavailable) return err;
         return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
+            // Downstream hook (cxn): ACP's "Authentication required".
+            .code = if (constellation_runtime.isCxnMode()) constellation_acp_auth.auth_required_code else ErrorCode.invalid_request,
             .message = if (constellation_runtime.isCxnMode())
-                credentials.missingCredentialMessageForProvider(effective_provider)
+                constellation_acp_auth.auth_required_message
             else if (effective_provider == .codex)
                 credentials.missing_chatgpt_credential_message
             else if (effective_provider == .grok)

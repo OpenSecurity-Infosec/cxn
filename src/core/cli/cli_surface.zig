@@ -59,6 +59,7 @@ const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const constellation_runtime = @import("../../constellation/runtime.zig");
 const constellation_upgrade = @import("../../constellation/upgrade.zig");
+const constellation_login = @import("../../constellation/login.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -1725,6 +1726,11 @@ fn runNonInteractiveWithDeps(
 
     // The MCP verbs print their own help, and pass `-h` after `--` to the server.
     if (topLevelHelpRequest(cfg.command_catalog, effective_args)) |kind| if (kind != .mcp) {
+        // Downstream hook (cxn): login and logout manage the Constellation key.
+        if (constellation_runtime.isCxnMode() and (kind == .login or kind == .logout)) {
+            try writeStdout(deps, if (kind == .login) constellation_login.login_help else constellation_login.logout_help);
+            return .handled_success;
+        }
         const text = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, kind);
         defer alloc.free(text);
         try writeStdout(deps, text);
@@ -1796,6 +1802,10 @@ fn runNonInteractiveWithDeps(
         .pr => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .pull_request),
         .issue => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .issue),
         .login => |rest| {
+            // Downstream hook (cxn): sign in to Constellation Router, never Vercel, Codex, or Grok.
+            if (constellation_runtime.isCxnMode()) {
+                return constellationLoginResult(try constellation_login.runLogin(alloc, rest, constellationLoginDeps(deps)));
+            }
             const login_args = parseLoginArgs(rest) catch |err| {
                 switch (err) {
                     error.ApiKeyNeedsVercel => try writeStderr(deps, "fx login: --api-key works only with vercel\n"),
@@ -1849,6 +1859,10 @@ fn runNonInteractiveWithDeps(
             return .handled_success;
         },
         .logout => |rest| {
+            // Downstream hook (cxn): remove the saved Constellation key.
+            if (constellation_runtime.isCxnMode()) {
+                return constellationLoginResult(try constellation_login.runLogout(alloc, rest, constellationLoginDeps(deps)));
+            }
             const maybe_login_provider = parseLoginProvider(rest) catch {
                 try writeStderr(deps, "usage: fx logout [vercel|codex|grok]\n");
                 return usage_failure;
@@ -2740,6 +2754,26 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     const message = try alloc.print("{s}: {s}\n", .{ command, problem });
     defer alloc.free(message);
     try writeStderr(deps, message);
+}
+
+fn constellationLoginDeps(deps: RunDeps) constellation_login.Deps {
+    return .{
+        .stdout_ctx = deps.stdout_ctx,
+        .stderr_ctx = deps.stderr_ctx,
+        .setup_ctx = deps.setup_ctx,
+        .write_stdout = deps.write_stdout,
+        .write_stderr = deps.write_stderr,
+        .read_masked_key = deps.read_masked_key,
+        .terminal_available = deps.setup_terminal_available,
+    };
+}
+
+fn constellationLoginResult(outcome: constellation_login.Outcome) RunResult {
+    return switch (outcome) {
+        .success => .handled_success,
+        .failure => .handled_failure,
+        .usage => usage_failure,
+    };
 }
 
 fn setupTerminalAvailableDefault(_: ?*anyopaque) bool {

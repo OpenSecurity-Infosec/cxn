@@ -56,6 +56,7 @@ const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const constellation_catalog = @import("../constellation/catalog.zig");
 const constellation_profiles = @import("../constellation/profiles.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_acp_auth = @import("../constellation/acp_auth.zig");
 const constellation_error_handlers = @import("../constellation/error_handlers/error_handlers.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -76,6 +77,7 @@ const libfx_provider_tool_registry = tool_dispatch.Registry{ .tools = &libfx_pro
 const AcpMethod = enum {
     request_cancel,
     initialize,
+    authenticate,
     session_cancel,
     session_new,
     session_load,
@@ -102,6 +104,7 @@ const AcpMethod = enum {
     fn parse(method: []const u8) AcpMethod {
         if (std.mem.eql(u8, method, "$/cancel_request")) return .request_cancel;
         if (std.mem.eql(u8, method, "initialize")) return .initialize;
+        if (std.mem.eql(u8, method, "authenticate")) return .authenticate;
         if (std.mem.eql(u8, method, "session/cancel")) return .session_cancel;
         if (std.mem.eql(u8, method, "session/new")) return .session_new;
         if (std.mem.eql(u8, method, "session/load")) return .session_load;
@@ -142,6 +145,7 @@ const AcpMethod = enum {
             .libfx_handoff,
             .libfx_follow_up,
             => false,
+            .authenticate,
             .session_list,
             .session_remove,
             .session_prompt,
@@ -596,6 +600,68 @@ pub fn selectCredentialForProvider(
 /// server because the host authorizes them at its fetch edge.
 fn hostManagesRoute(cfg: Config, provider: model_provider.ProviderId) bool {
     return provider != .gateway and cfg.provider_auth_mode == .host_managed;
+}
+
+/// Downstream hook (cxn): true when the process can run a session, because it
+/// needs no Constellation Router API key or one resolves now. The first key
+/// found after a keyless `initialize` becomes the server's credential and
+/// starts the catalog sync `initialize` skipped.
+fn ensureConstellationKey(state: *ServerState, alloc: Allocator) !bool {
+    const host_managed = state.cfg.auth_mode == .host_managed;
+    if (!constellation_acp_auth.keyRequired(host_managed, state.cfg.credential_override)) return true;
+    if (constellation_acp_auth.keyMissing(alloc, host_managed, state.cfg.credential_override)) return false;
+    if (state.credential_source != null) return true;
+    if (!try selectCredentialForProvider(state, .gateway)) return false;
+    startConstellationCatalogSync(state);
+    return true;
+}
+
+fn writeConstellationAuthRequired(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
+    return state.writer.writeError(alloc, id, .{
+        .code = constellation_acp_auth.auth_required_code,
+        .message = constellation_acp_auth.auth_required_message,
+    });
+}
+
+/// Downstream hook (cxn): ACP `authenticate`. cxn's only method is a terminal
+/// method, which a client runs as a process rather than calling this, but a
+/// client that calls it anyway gets the key a finished `cxn login` saved.
+/// fx advertises no methods and keeps answering "Method not found".
+fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    if (!constellation_runtime.isCxnMode()) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.method_not_found,
+            .message = "Method not found",
+        });
+    }
+    switch (try constellation_acp_auth.parseAuthenticateRequest(alloc, msg.params_raw)) {
+        .cxn_login => {},
+        .unknown_method => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = constellation_acp_auth.unknown_method_message,
+        }),
+    }
+    if (!constellation_acp_auth.keyRequired(state.cfg.auth_mode == .host_managed, state.cfg.credential_override)) {
+        return state.writer.writeResponse(alloc, msg.id, "{}");
+    }
+    var prepared = (try auth_runtime.prepareCredential(
+        state.alloc,
+        state.cfg.gateway_provider.oauth_transport,
+        state.cfg.secret_store,
+        .gateway,
+        state.gateway_source_preference,
+    )) orelse return writeConstellationAuthRequired(state, alloc, msg.id);
+    defer prepared.deinit(state.alloc);
+    const first_key = state.credential_source == null;
+    {
+        // No prompt is running (`waitsForActivePrompt`), so nothing borrows
+        // the key this replaces.
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(state, &prepared);
+    }
+    if (first_key) startConstellationCatalogSync(state);
+    return state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
 /// A tokenless credential that marks a route as authorized by the host.
@@ -1679,6 +1745,15 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         });
     }
 
+    // Downstream hook (cxn): requests that run a session need a Constellation
+    // Router API key, read again on each request so a `cxn login` run in
+    // another process takes effect without a restart.
+    if (comptime !host_target.is_wasm) {
+        if (constellation_acp_auth.gatesMethod(msg.method) and !try ensureConstellationKey(state, alloc)) {
+            return writeConstellationAuthRequired(state, alloc, msg.id);
+        }
+    }
+
     if (method == .session_cancel) {
         if (!try requireActiveSessionTarget(state, alloc, msg)) return;
         handleCancel(state, true);
@@ -1745,6 +1820,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
+        .authenticate => handleAuthenticate(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -2876,6 +2952,9 @@ const InitializeRequest = struct {
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
+    /// Downstream hook (cxn): the client can run a terminal sign-in
+    /// (`constellation_acp_auth.clientSupportsTerminalAuth`).
+    client_terminal_auth: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
@@ -2932,6 +3011,7 @@ fn parseInitializeRequest(
     if (capabilities.object.get("terminal")) |value| {
         request.client_terminal = value == .bool and value.bool;
     }
+    request.client_terminal_auth = constellation_acp_auth.clientSupportsTerminalAuth(capabilities);
     request.client_elicitation = elicitation.parseAcpCapabilities(capabilities);
     if (allow_libfx) {
         if (capabilities.object.get("libfx")) |libfx| {
@@ -3183,7 +3263,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         state.credential_refresh_after_ms = null;
         state.account_id = null;
         state.gateway_team = null;
-    } else {
+    } else adopt: {
         var startup_credential = startup.takeCredential();
         defer if (startup_credential) |*credential| credential.deinit(alloc);
         var routed_credential: ?credentials.Credential = null;
@@ -3211,6 +3291,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 if (state.provider == .gateway) startup.credential_source_preference else null,
             );
             if (routed_credential == null) {
+                // Downstream hook (cxn): initialize without a key, so the
+                // client can read `authMethods`; session requests answer
+                // "Authentication required" until a key resolves.
+                if (constellation_runtime.isCxnMode()) break :adopt;
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = credentials.missingCredentialMessageForProvider(state.provider),
@@ -3219,6 +3303,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             break :routed &routed_credential.?;
         };
         if (credential.token.len == 0 and credential.source != .configured) {
+            // Downstream hook (cxn): as above.
+            if (constellation_runtime.isCxnMode()) break :adopt;
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = credentials.missingCredentialMessageForProvider(state.provider),
@@ -3288,7 +3374,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     &cached.catalog,
                 );
             }
-            should_start_constellation_sync = true;
+            // Downstream hook (cxn): without a key the sync waits for the
+            // first session request that finds one (`ensureConstellationKey`).
+            should_start_constellation_sync = state.cfg.auth_mode == .host_managed or state.credential_source != null;
         } else {
             _ = try resolveSelectedModelCapabilities(state, startup_catalog);
             // The catalog just loaded; its Token Pass marks can answer for the
@@ -3340,6 +3428,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
+        // Downstream hook (cxn): Constellation sign-in methods.
+        .auth_methods_json = constellation_acp_auth.authMethodsJson(
+            constellation_runtime.isCxnMode(),
+            state.cfg.auth_mode == .host_managed,
+            request.client_terminal_auth,
+        ),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
     if (should_start_constellation_sync) {

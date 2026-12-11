@@ -138,13 +138,24 @@ pub fn activeApiKeySourceLabel() []const u8 {
     };
 }
 
+const primary_api_key_env_names = .{
+    "CXN_API_KEY",
+    "CONSTELLATION_API_KEY",
+    "FX_CONSTELLATION_API_KEY",
+};
+
 fn resolvePrimaryEnvApiKey() ?[]const u8 {
-    inline for (.{
-        "CXN_API_KEY",
-        "CONSTELLATION_API_KEY",
-        "FX_CONSTELLATION_API_KEY",
-    }) |key| {
+    inline for (primary_api_key_env_names) |key| {
         if (nonEmptyEnv(key)) |value| return value;
+    }
+    return null;
+}
+
+/// The name of the set environment variable whose key wins over
+/// `~/.fx/constellation.json`, or null when none is set.
+pub fn primaryEnvApiKeyName() ?[]const u8 {
+    inline for (primary_api_key_env_names) |key| {
+        if (nonEmptyEnv(key) != null) return key;
     }
     return null;
 }
@@ -201,6 +212,56 @@ fn resolveApiKeyFromHomeAlloc(
         return try alloc.dupe(u8, fallback_key);
     }
     return null;
+}
+
+pub const config_file_display_path = "~/.fx/constellation.json";
+
+/// `<home>/.fx/constellation.json`. Caller owns the returned path.
+pub fn constellationConfigPathAlloc(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
+    return std.Io.Dir.path.join(alloc, &.{ home, ".fx", "constellation.json" });
+}
+
+/// Reads `<home>/.fx/constellation.json`, or null when it is missing or
+/// unreadable. Caller owns the bytes, which can hold the API key, and frees
+/// them with `secret.zeroAndFree`.
+pub fn readConstellationConfigAlloc(alloc: Allocator, home: []const u8) Allocator.Error!?[]u8 {
+    const path = try constellationConfigPathAlloc(alloc, home);
+    defer alloc.free(path);
+    return readConfigFileAlloc(alloc, path);
+}
+
+/// Replaces `<home>/.fx/constellation.json` with `bytes` through a temp file
+/// and an atomic rename (R3.4), creating `<home>/.fx` as 0700 when missing.
+/// The file holds the API key, so the temp file is created 0600 and the
+/// rename keeps that mode.
+pub fn writeConstellationConfig(alloc: Allocator, home: []const u8, bytes: []const u8) !void {
+    if (home.len == 0) return error.MissingHomeDirectory;
+    const io = io_mod.getIo();
+    const fx_dir = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(fx_dir);
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io, fx_dir, std.Io.File.Permissions.fromMode(0o700));
+    const path = try constellationConfigPathAlloc(alloc, home);
+    defer alloc.free(path);
+
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_path = try alloc.print("{s}.tmp.{s}", .{ path, rand_hex });
+    defer alloc.free(tmp_path);
+    var cleanup = true;
+    // A failed write leaves only the temp file, and the old file stays whole.
+    defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+    {
+        var file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
+            .exclusive = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
+    }
+    try std.Io.Dir.renameAbsolute(tmp_path, path, io);
+    cleanup = false;
 }
 
 fn readConfigFileAlloc(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8 {

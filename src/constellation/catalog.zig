@@ -145,6 +145,39 @@ fn fetchLiveCatalog(
     } };
 }
 
+pub const KeyCheck = union(enum) {
+    accepted,
+    /// The router answered 401 or 403.
+    rejected: std.http.Status,
+    /// The router could not be reached or gave another answer, so the key's
+    /// validity is unknown.
+    unverified: model_catalog.FailureCategory,
+};
+
+/// Asks Constellation Router's `/models` whether it accepts `api_key`, giving
+/// up after `timeout_ms`. It writes no disk cache.
+pub fn checkApiKey(
+    alloc: Allocator,
+    base_url: []const u8,
+    api_key: []const u8,
+    timeout_ms: i64,
+) Allocator.Error!KeyCheck {
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var outcome = try fetchLiveCatalog(alloc, base_url, api_key, false, &cancel_flag, timeout_ms);
+    switch (outcome) {
+        .loaded => |*loaded| {
+            loaded.deinit(alloc);
+            return .accepted;
+        },
+        .failed => |failure| {
+            if (failure.category == .authentication) {
+                if (failure.http_status) |status| return .{ .rejected = status };
+            }
+            return .{ .unverified = failure.category };
+        },
+    }
+}
+
 fn fetchCatalogForProvider(
     _: ?*anyopaque,
     alloc: Allocator,
