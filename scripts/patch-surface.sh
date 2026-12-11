@@ -41,7 +41,10 @@ OWNED_PREFIXES=(
   ".github/PULL_REQUEST_TEMPLATE.md"
   ".github/workflows/upstream-sync.yml"
   ".github/workflows/patch-surface.yml"
+  ".github/workflows/cxn-release.yml"
   "scripts/patch-surface.sh"
+  "scripts/cxn-release.sh"
+  "scripts/cxn-registry-entry.sh"
 )
 
 upstream=()

@@ -40,8 +40,12 @@ origin/main            ← shipping downstream `cxn` trunk
 
 - Warn budget: 12 files. Fail budget: 50 files.
 - Enforced by `.github/workflows/patch-surface.yml` via `./scripts/patch-surface.sh`.
-- Downstream-owned paths excluded from the count: `src/constellation/`, `docs/`, the two `cxn` workflows, and `scripts/patch-surface.sh`.
+- Downstream-owned paths excluded from the count: `src/constellation/`, `docs/`, the three `cxn` workflows (`upstream-sync.yml`, `patch-surface.yml`, `cxn-release.yml`), `scripts/patch-surface.sh`, and the release scripts `scripts/cxn-release.sh` and `scripts/cxn-registry-entry.sh`.
 - Keep downstream logic inside `src/constellation/` behind thin registration hooks rather than expanding upstream file touches.
+
+## Releases
+
+[RELEASING.md](RELEASING.md) covers the release steps, the GitHub release asset contract that `cxn upgrade` reads, and the ACP Registry entry. Release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 ## Downstream layout
 

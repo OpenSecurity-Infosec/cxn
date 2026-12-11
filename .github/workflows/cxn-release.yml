@@ -1,0 +1,149 @@
+name: cxn Release
+
+# Builds, smoke-tests, and publishes a cxn GitHub release when a v<version>
+# tag is pushed. scripts/cxn-release.sh owns the packaging and the asset
+# contract, so a release built here matches one built locally. See
+# docs/cxn/RELEASING.md.
+#
+# workflow_dispatch builds and smoke-tests without publishing (dry_run, the
+# default). Publishing from a dispatch needs dry_run off and a tag ref.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and smoke-test only, without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cxn-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  version:
+    name: Check version
+    if: github.repository == 'OpenSecurity-Infosec/cxn'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Match the tag to src/constellation/runtime.zig
+        id: version
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          version="$(scripts/cxn-release.sh --print-version)"
+          tag="v$version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            printf '::error::tag %s does not match src/constellation/runtime.zig version %s\n' "$GITHUB_REF_NAME" "$tag"
+            exit 1
+          fi
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF_TYPE" != tag ]; then
+            printf '::error::publishing needs the %s tag ref, not %s\n' "$tag" "$GITHUB_REF"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: version
+    if: github.repository == 'OpenSecurity-Infosec/cxn'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        platform: [linux-x86_64, linux-aarch64, macos-x86_64, macos-aarch64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: cxn-release-${{ matrix.platform }}
+
+      - name: Build and package
+        run: scripts/cxn-release.sh --platform "${{ matrix.platform }}" --out "$RUNNER_TEMP/cxn-dist"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxn-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/cxn-dist/cxn-${{ matrix.platform }}.tar.gz
+            ${{ runner.temp }}/cxn-dist/cxn-${{ matrix.platform }}.tar.gz.sha256
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke ${{ matrix.platform }}
+    needs: [version, build]
+    if: github.repository == 'OpenSecurity-Infosec/cxn'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - platform: macos-x86_64
+            runner: macos-15-intel
+          - platform: macos-aarch64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download archive
+        uses: actions/download-artifact@v4
+        with:
+          name: cxn-${{ matrix.platform }}
+          path: ${{ runner.temp }}/cxn-dist
+
+      - name: Verify and smoke-test
+        run: scripts/cxn-release.sh --no-build --smoke --platform "${{ matrix.platform }}" --out "$RUNNER_TEMP/cxn-dist"
+
+  release:
+    name: Publish ${{ needs.version.outputs.tag }}
+    needs: [version, build, smoke]
+    if: >-
+      github.repository == 'OpenSecurity-Infosec/cxn' &&
+      (github.event_name == 'push' || !inputs.dry_run)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cxn-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/cxn-dist
+
+      # The script creates the release as a draft, uploads every asset, and
+      # only then publishes it, so the ACP Registry's hourly updater never
+      # sees a release with missing assets.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/cxn-release.sh --no-build --publish --out "$RUNNER_TEMP/cxn-dist" --repo "$GITHUB_REPOSITORY"
