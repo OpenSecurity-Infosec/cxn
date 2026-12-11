@@ -300,7 +300,8 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeAll(",\"title\":");
     try writeJsonStr(agent_name, w);
     try w.writeAll(",\"version\":");
-    try writeJsonStr(build_options.app_version, w);
+    const agent_version = if (constellation_runtime.isCxnMode()) constellation_runtime.version else build_options.app_version;
+    try writeJsonStr(agent_version, w);
     try w.writeAll("},");
     try w.writeAll("\"authMethods\":[]}");
 }

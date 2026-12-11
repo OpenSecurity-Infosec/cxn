@@ -94,6 +94,89 @@ fn knownModelFamily(entry: catalog.KnownModel) []const u8 {
     return canonicalProvider(inferProviderFamily(entry.id));
 }
 
+/// Filters out non-chat media/embedding models (for example image generators
+/// such as `gemini-nano-banana-3`, `imagen`, `dall-e`, or audio/embedding
+/// endpoints) so refusal recovery never selects them for text evaluation or
+/// chat fallback.
+pub fn isNonChatModelId(id: []const u8) bool {
+    return std.ascii.findIgnoreCase(id, "nano-banana") != null or
+        std.ascii.findIgnoreCase(id, "imagen") != null or
+        std.ascii.findIgnoreCase(id, "dall-e") != null or
+        std.ascii.findIgnoreCase(id, "whisper") != null or
+        std.ascii.findIgnoreCase(id, "embedding") != null or
+        std.ascii.findIgnoreCase(id, "rerank") != null or
+        std.ascii.findIgnoreCase(id, "moderation") != null or
+        std.ascii.findIgnoreCase(id, "-tts") != null or
+        std.ascii.startsWithIgnoreCase(id, "tts-");
+}
+
+fn fastEvaluatorRank(id: []const u8) u8 {
+    if (std.ascii.findIgnoreCase(id, "haiku") != null) return 10;
+    if (std.ascii.findIgnoreCase(id, "carbon") != null) return 15;
+    if (std.ascii.findIgnoreCase(id, "mini") != null) return 20;
+    if (std.ascii.findIgnoreCase(id, "flash") != null) return 25;
+    if (std.ascii.findIgnoreCase(id, "grok-4.5") != null) return 30;
+    if (std.ascii.findIgnoreCase(id, "gpt-6.1-sol") != null) return 35;
+    if (std.ascii.findIgnoreCase(id, "ember") != null) return 40;
+    if (std.ascii.findIgnoreCase(id, "sonnet") != null) return 50;
+    if (std.ascii.findIgnoreCase(id, "sol") != null) return 55;
+    return 80;
+}
+
+/// Resolves built-in `constellation/efficient` secondary roles to an available
+/// concrete chat model when the active router catalog (such as shared
+/// `infer.cxn.sh`) does not advertise the synthetic `constellation/efficient`
+/// workflow. Explicitly configured secondary models and routers that do
+/// advertise `constellation/efficient` are left untouched.
+pub fn resolveSecondaryModelsFromCatalog(
+    alloc: Allocator,
+    cfg: *config_mod.ResolvedConfig,
+    available_models: []const catalog.KnownModel,
+    refused_model: []const u8,
+    refused_provider: ?[]const u8,
+) Allocator.Error!void {
+    if (available_models.len == 0) return;
+
+    for (available_models) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.id, config_mod.default_evaluator_model)) return;
+    }
+
+    const needs_eval = std.ascii.eqlIgnoreCase(cfg.evaluator_model, config_mod.default_evaluator_model);
+    const needs_rewriter = std.ascii.eqlIgnoreCase(cfg.rewriter_model, config_mod.default_evaluator_model);
+    const needs_summarizer = std.ascii.eqlIgnoreCase(cfg.summarizer_model, config_mod.default_evaluator_model);
+    if (!needs_eval and !needs_rewriter and !needs_summarizer) return;
+
+    const refused_family = canonicalProvider(refused_provider orelse inferProviderFamily(refused_model));
+
+    var best_cross: ?[]const u8 = null;
+    var best_cross_rank: u8 = 255;
+    var best_any: ?[]const u8 = null;
+    var best_any_rank: u8 = 255;
+
+    for (available_models) |entry| {
+        if (isNonChatModelId(entry.id)) continue;
+        if (std.ascii.startsWithIgnoreCase(entry.id, "constellation/")) continue;
+        const rank = fastEvaluatorRank(entry.id);
+        const same_model = std.ascii.eqlIgnoreCase(entry.id, refused_model);
+        const fam = knownModelFamily(entry);
+        const same_family = std.ascii.eqlIgnoreCase(fam, refused_family);
+        if (!same_model and !same_family and rank < best_cross_rank) {
+            best_cross = entry.id;
+            best_cross_rank = rank;
+        }
+        const effective_rank: u8 = if (same_model) rank +| 40 else rank;
+        if (effective_rank < best_any_rank) {
+            best_any = entry.id;
+            best_any_rank = effective_rank;
+        }
+    }
+
+    const chosen = best_cross orelse best_any orelse return;
+    if (needs_eval) try config_mod.replaceString(alloc, &cfg.evaluator_model, chosen);
+    if (needs_rewriter) try config_mod.replaceString(alloc, &cfg.rewriter_model, chosen);
+    if (needs_summarizer) try config_mod.replaceString(alloc, &cfg.summarizer_model, chosen);
+}
+
 /// Selects up to `max_candidates` fallback models, preferring distinct upstream
 /// provider families from the refusing model/provider first.
 pub fn selectFallbackCandidates(
@@ -144,6 +227,7 @@ pub fn selectFallbackCandidates(
     for (available_models) |entry| {
         if (out.items.len >= limit) break;
         if (needs_tools and !entry.has_tool_use) continue;
+        if (isNonChatModelId(entry.id)) continue;
         if (std.ascii.eqlIgnoreCase(entry.id, refused_model)) continue;
         if (std.ascii.startsWithIgnoreCase(entry.id, "constellation/")) continue;
         const fam = knownModelFamily(entry);
@@ -157,6 +241,7 @@ pub fn selectFallbackCandidates(
     for (available_models) |entry| {
         if (out.items.len >= limit) break;
         if (needs_tools and !entry.has_tool_use) continue;
+        if (isNonChatModelId(entry.id)) continue;
         if (std.ascii.eqlIgnoreCase(entry.id, refused_model)) continue;
         if (std.ascii.startsWithIgnoreCase(entry.id, "constellation/")) continue;
         const fam = knownModelFamily(entry);
@@ -169,6 +254,7 @@ pub fn selectFallbackCandidates(
     for (available_models) |entry| {
         if (out.items.len >= limit) break;
         if (needs_tools and !entry.has_tool_use) continue;
+        if (isNonChatModelId(entry.id)) continue;
         if (std.ascii.eqlIgnoreCase(entry.id, refused_model)) continue;
         if (containsIgnoreCase(out.items, entry.id)) continue;
         try out.append(alloc, try alloc.dupe(u8, entry.id));
@@ -636,4 +722,36 @@ test "parseJudgeJson validates bounds and rejects malformed responses" {
     try std.testing.expectEqual(@as(usize, 1), try parseJudgeJson(alloc, "{\"winner_index\":1,\"reason\":\"more thorough\"}", 2));
     try std.testing.expectError(error.InvalidJudgeIndex, parseJudgeJson(alloc, "{\"winner_index\":3}", 2));
     try std.testing.expectError(error.MalformedJudgeJson, parseJudgeJson(alloc, "no json", 2));
+}
+
+test "resolveSecondaryModelsFromCatalog adapts default constellation/efficient to concrete shared-router models and skips image models" {
+    const alloc = std.testing.allocator;
+    var cfg = config_mod.ResolvedConfig{
+        .evaluator_model = try alloc.dupe(u8, config_mod.default_evaluator_model),
+        .rewriter_model = try alloc.dupe(u8, config_mod.default_evaluator_model),
+        .summarizer_model = try alloc.dupe(u8, config_mod.default_evaluator_model),
+        .max_fallback_models = 3,
+    };
+    defer cfg.deinit(alloc);
+
+    const shared_models = [_]catalog.KnownModel{
+        .{ .id = @constCast("gemini-nano-banana-3"), .owned_by = @constCast("google"), .has_tool_use = true },
+        .{ .id = @constCast("claude-haiku-5-5"), .owned_by = @constCast("claude"), .has_tool_use = true },
+        .{ .id = @constCast("gemini-4-carbon"), .owned_by = @constCast("google"), .has_tool_use = true },
+        .{ .id = @constCast("gpt-6.2-sol"), .owned_by = @constCast("codex"), .has_tool_use = true },
+    };
+
+    try resolveSecondaryModelsFromCatalog(alloc, &cfg, &shared_models, "claude-sonnet-5-5", "claude");
+    // Cross-provider fast model (google/gemini-4-carbon) beats same-family claude-haiku-5-5 and skips image-only nano-banana.
+    try std.testing.expectEqualStrings("gemini-4-carbon", cfg.evaluator_model);
+    try std.testing.expectEqualStrings("gemini-4-carbon", cfg.rewriter_model);
+
+    var selected = try selectFallbackCandidates(alloc, &cfg, &shared_models, "claude-sonnet-5-5", "claude", true);
+    defer {
+        for (selected.items) |m| alloc.free(m);
+        selected.deinit(alloc);
+    }
+    for (selected.items) |m| {
+        try std.testing.expect(!std.mem.eql(u8, m, "gemini-nano-banana-3"));
+    }
 }

@@ -575,7 +575,15 @@ pub fn saveCurrentConfigToHome(alloc: Allocator, home: []const u8) !void {
     cleanup = false;
 }
 
-fn replaceString(alloc: Allocator, slot: *[]u8, value: []const u8) !void {
+/// Returns the active effective refusal policy for ACP/UI selectors (`.off`
+/// whenever refusal handling is disabled).
+pub fn activeRefusalPolicy(alloc: Allocator) policy.RefusalPolicy {
+    var cfg = resolve(alloc) catch return .off;
+    defer cfg.deinit(alloc);
+    return if (cfg.isActive()) cfg.refusal_policy else .off;
+}
+
+pub fn replaceString(alloc: Allocator, slot: *[]u8, value: []const u8) !void {
     const duped = try alloc.dupe(u8, value);
     alloc.free(slot.*);
     slot.* = duped;

@@ -2194,6 +2194,12 @@ pub fn writeSessionConfigOptionsArray(
         try w.writeAll(",");
         try writeProfileConfigOption(w, constellation_profiles.activeProfile());
     }
+    if (comptime !host_target.is_wasm) {
+        if (constellation_runtime.isCxnMode()) {
+            try w.writeAll(",");
+            try writeRefusalPolicyConfigOption(w, constellation_error_handlers.config.activeRefusalPolicy(state.alloc));
+        }
+    }
     try w.writeAll("]");
 }
 
@@ -2406,6 +2412,34 @@ pub fn writeProfileConfigOption(
     try w.writeAll("]}");
 }
 
+pub fn writeRefusalPolicyConfigOption(
+    w: *std.Io.Writer,
+    current: constellation_error_handlers.policy.RefusalPolicy,
+) !void {
+    try w.writeAll("{\"id\":\"handle_refusals\",\"name\":\"Refusal Handling\",\"description\":\"Constellation safety refusal recovery policy\",\"category\":\"other\",\"type\":\"select\",\"currentValue\":");
+    try writeJsonStr(current.label(), w);
+    try w.writeAll(",\"options\":[");
+    const choices = [_]struct { value: []const u8, name: []const u8, description: []const u8 }{
+        .{ .value = "off", .name = "Off", .description = "Pass upstream refusals through unchanged" },
+        .{ .value = "detect", .name = "Detect", .description = "Classify refusals and record telemetry without replaying" },
+        .{ .value = "prune", .name = "Prune", .description = "Prune prior context above the latest prompt and retry" },
+        .{ .value = "rewrite", .name = "Rewrite", .description = "Attribute refusal triggers and replay a compliant rewrite" },
+        .{ .value = "fallback", .name = "Fallback", .description = "Parallel multi-provider fallback with evaluator judge" },
+        .{ .value = "full", .name = "Full", .description = "Escalate prune, rewrite, and multi-provider fallback" },
+    };
+    for (choices, 0..) |choice, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.writeAll("{\"value\":");
+        try writeJsonStr(choice.value, w);
+        try w.writeAll(",\"name\":");
+        try writeJsonStr(choice.name, w);
+        try w.writeAll(",\"description\":");
+        try writeJsonStr(choice.description, w);
+        try w.writeAll("}");
+    }
+    try w.writeAll("]}");
+}
+
 fn writeModesArray(w: *std.Io.Writer, registry: mode_registry.Registry) !void {
     try w.writeAll("[");
     for (registry.modes, 0..) |mode, i| {
@@ -2436,7 +2470,20 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
-    if (capabilities.reasoning_efforts.len == 0) return null;
+    if (capabilities.reasoning_efforts.len == 0) {
+        if (constellation_runtime.isCxnMode()) {
+            return .{
+                .efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
+                    types.ReasoningEffort.literal("low"),
+                    types.ReasoningEffort.literal("medium"),
+                    types.ReasoningEffort.literal("high"),
+                    types.ReasoningEffort.literal("xhigh"),
+                }),
+                .current = active.effort,
+            };
+        }
+        return null;
+    }
     return .{ .efforts = capabilities.reasoning_efforts, .current = active.effort };
 }
 

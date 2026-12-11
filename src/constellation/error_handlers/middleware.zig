@@ -23,6 +23,7 @@ const invoker_mod = @import("invoker.zig");
 const overlay = @import("overlay.zig");
 const registry_mod = @import("registry.zig");
 const telemetry = @import("telemetry.zig");
+const fallback = @import("refusal/fallback.zig");
 const loop_detector = @import("refusal/loop_detector.zig");
 const refusal_handler = @import("refusal/handler.zig");
 
@@ -130,6 +131,17 @@ fn streamWithErrorHandlers(
     var invoker_impl = invoker_mod.ConstellationInvoker.init(initial_req);
     const invoker = invoker_impl.invoker();
 
+    var known_models = try catalog.snapshotKnownModels(alloc, runtime.resolveBaseUrl());
+    defer catalog.freeKnownModels(alloc, &known_models);
+
+    try fallback.resolveSecondaryModelsFromCatalog(
+        alloc,
+        &cfg,
+        known_models.items,
+        raw_outcome.served_model orelse initial_req.model,
+        raw_outcome.served_provider,
+    );
+
     telemetry.setActiveStage(.classifying);
     var classification = try classifier.classify(alloc, raw_outcome, &cfg, invoker, loop_info.detected);
     defer classification.deinit(alloc);
@@ -139,9 +151,6 @@ fn streamWithErrorHandlers(
         initial_result_owned = false;
         return initial_result;
     }
-
-    var known_models = try catalog.snapshotKnownModels(alloc, runtime.resolveBaseUrl());
-    defer catalog.freeKnownModels(alloc, &known_models);
 
     var outcome = try default_registry.dispatch(.{
         .alloc = alloc,

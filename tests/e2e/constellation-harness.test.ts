@@ -632,6 +632,7 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(initResp.error).toBeUndefined();
     expect(initResp.result.agentInfo.name).toBe("cxn");
     expect(initResp.result.agentInfo.title).toBe("cxn");
+    expect(initResp.result.agentInfo.version).toBe("0.2.0");
     expect(initResp.result.agentCapabilities.loadSession).toBe(true);
 
     const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
@@ -1659,12 +1660,47 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(newResp.error).toBeUndefined();
     const sessionId = newResp.result.sessionId as string;
 
+    const refusalOpt = newResp.result.configOptions.find((o: any) => o.id === "handle_refusals");
+    expect(refusalOpt).toBeDefined();
+    expect(refusalOpt.currentValue).toBe("off");
+    expect(refusalOpt.options.map((o: any) => o.value)).toEqual([
+      "off",
+      "detect",
+      "prune",
+      "rewrite",
+      "fallback",
+      "full",
+    ]);
+
     const setRefusals = await client.request("session/set_config_option", {
       sessionId,
       configId: "handle_refusals",
       value: "full",
     });
     expect(setRefusals.error).toBeUndefined();
+    expect(
+      setRefusals.result.configOptions.find((o: any) => o.id === "handle_refusals").currentValue,
+    ).toBe("full");
+
+    // Non-codex concrete models must accept effort selection without -32602.
+    const setClaude = await client.request("session/set_config_option", {
+      sessionId,
+      configId: "model",
+      value: "anthropic/claude-sonnet-4.6",
+    });
+    expect(setClaude.error).toBeUndefined();
+    const setClaudeEffort = await client.request("session/set_config_option", {
+      sessionId,
+      configId: "effort",
+      value: "high",
+    });
+    expect(setClaudeEffort.error).toBeUndefined();
+    const restoreAuto = await client.request("session/set_config_option", {
+      sessionId,
+      configId: "model",
+      value: "constellation/auto",
+    });
+    expect(restoreAuto.error).toBeUndefined();
 
     const setEval = await client.request("session/set_config_option", {
       sessionId,
