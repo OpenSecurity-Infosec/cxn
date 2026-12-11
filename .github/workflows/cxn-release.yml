@@ -21,8 +21,11 @@ on:
 permissions:
   contents: read
 
+# One queue per ref. GitHub keeps at most one pending run per group and cancels
+# it when another run queues, so a shared group would let a dry run or a newer
+# tag cancel a pending publish run. Runs for the same tag still wait their turn.
 concurrency:
-  group: cxn-release
+  group: cxn-release-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -83,6 +86,9 @@ jobs:
       - name: Build and package
         run: scripts/cxn-release.sh --platform "${{ matrix.platform }}" --out "$RUNNER_TEMP/cxn-dist"
 
+      # The .stamp ties the archive to this commit. The smoke and release jobs
+      # check it out again and run the script with --no-build, which refuses
+      # an archive whose stamp does not match. It is never a release asset.
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
@@ -90,6 +96,7 @@ jobs:
           path: |
             ${{ runner.temp }}/cxn-dist/cxn-${{ matrix.platform }}.tar.gz
             ${{ runner.temp }}/cxn-dist/cxn-${{ matrix.platform }}.tar.gz.sha256
+            ${{ runner.temp }}/cxn-dist/cxn-${{ matrix.platform }}.tar.gz.stamp
           if-no-files-found: error
 
   smoke:

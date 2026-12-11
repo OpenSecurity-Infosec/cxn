@@ -15,6 +15,18 @@
 #   platforms linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
 #   Asset names never contain the version.
 #
+# Each build also writes cxn-<platform>.tar.gz.stamp next to the archive. The
+# stamp is not a release asset. It ties the archive to the commit that built it:
+#   tag v<version>
+#   commit <git rev-parse HEAD>
+#   tree clean|dirty
+#   sha256 <hex of the archive>
+# Every archive the script verifies needs a stamp that matches the current tag,
+# HEAD, and the archive's bytes, and --publish also needs tree clean. A build
+# run first deletes SHA256SUMS, latest.txt, and every other platform's archive
+# whose stamp is not this tag at a clean HEAD, so leftovers from an earlier run
+# never join this one.
+#
 # Usage:
 #   scripts/cxn-release.sh [--out DIR] [--platform P]... [--no-build] [--smoke]
 #                          [--publish] [--repo OWNER/NAME]
@@ -22,13 +34,16 @@
 #
 #   --out DIR       where the assets go (default: zig-out/dist, which git ignores)
 #   --platform P    limit building, packaging, and smoke tests to P (repeatable)
-#   --no-build      use the archives already in DIR instead of building
-#   --smoke         smoke-test every selected platform's archive; the host must
+#   --no-build      use the archives already in DIR instead of building; each
+#                   needs a stamp that matches the current tag and HEAD
+#   --smoke        smoke-test every selected platform's archive; the host must
 #                   run that platform. Without it, a build smoke-tests only the
 #                   archive for the host platform, when it built one.
 #   --publish       create the GitHub release as a draft, upload every asset,
 #                   then publish it. Refuses on a dirty tree, when HEAD is not
-#                   tagged v<version>, or when the release is already published.
+#                   tagged v<version>, when an archive's stamp is not this tag
+#                   at this clean commit, or when the release is already
+#                   published.
 #   --repo R        GitHub repository (default: $GITHUB_REPOSITORY, then
 #                   OpenSecurity-Infosec/cxn)
 #   --print-version print <version> and exit
@@ -150,18 +165,93 @@ out_dir="$(cd "$out_dir" && pwd)"
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
 
+# The stamps record the commit and tree state each archive was built from.
+head_commit="$(git rev-parse --verify HEAD)" || die "cannot read HEAD; run from a git checkout"
+exclude=()
+case "$out_dir/" in
+  "$repo_root/"*) exclude=(":(exclude)${out_dir#"$repo_root/"}") ;;
+esac
+dirty="$(git status --porcelain --untracked-files=all -- . ${exclude[@]+"${exclude[@]}"})"
+if [ -z "$dirty" ]; then
+  tree_state=clean
+else
+  tree_state=dirty
+fi
+
 # A published release must come from the tagged, clean commit, so check that
 # before spending minutes on a build.
 if (( publish )); then
   command -v gh >/dev/null 2>&1 || die "--publish needs the gh CLI"
-  exclude=()
-  case "$out_dir/" in
-    "$repo_root/"*) exclude=(":(exclude)${out_dir#"$repo_root/"}") ;;
-  esac
-  dirty="$(git status --porcelain --untracked-files=all -- . ${exclude[@]+"${exclude[@]}"})"
-  [ -z "$dirty" ] || die "the working tree is not clean:
+  [ "$tree_state" = clean ] || die "the working tree is not clean:
 $dirty"
   git tag --points-at HEAD | grep -qx "$tag" || die "HEAD is not tagged $tag"
+fi
+
+archive_sha256() {
+  # Prints the hex SHA-256 of a file in the current directory.
+  sha256_line "$1" | awk '{ print $1 }'
+}
+
+stamp_field() {
+  # Prints the value of the "<key> <value>" line in a stamp file.
+  sed -n "s/^$2 //p" "$1"
+}
+
+write_stamp() {
+  local archive="$1"
+  (
+    cd "$out_dir"
+    printf 'tag %s\ncommit %s\ntree %s\nsha256 %s\n' \
+      "$tag" "$head_commit" "$tree_state" "$(archive_sha256 "$archive")" >"$archive.stamp"
+  )
+}
+
+stamp_problem() {
+  # Prints why an archive's stamp does not tie it to this release, or nothing
+  # when it does. A dirty stamp passes only while the tree is dirty too, which
+  # --publish never allows.
+  local archive="$1" stamp s_tag s_commit s_tree s_sha
+  stamp="$out_dir/$archive.stamp"
+  if [ ! -f "$stamp" ]; then
+    printf 'it has no stamp %s.stamp' "$archive"
+    return 0
+  fi
+  s_tag="$(stamp_field "$stamp" tag)"
+  s_commit="$(stamp_field "$stamp" commit)"
+  s_tree="$(stamp_field "$stamp" tree)"
+  s_sha="$(stamp_field "$stamp" sha256)"
+  if [ "$s_tag" != "$tag" ] || [ "$s_commit" != "$head_commit" ]; then
+    printf 'its stamp says %s at %s, not %s at %s' \
+      "${s_tag:-?}" "${s_commit:-?}" "$tag" "$head_commit"
+  elif [ "$s_tree" != clean ] && [ "$tree_state" != dirty ]; then
+    printf 'its stamp says it was built from a %s tree' "${s_tree:-?}"
+  elif [ "$s_sha" != "$(cd "$out_dir" && archive_sha256 "$archive")" ]; then
+    printf 'its stamp records SHA-256 %s, which is not the archive' "${s_sha:-?}"
+  fi
+}
+
+remove_platform_files() {
+  rm -f "$out_dir/cxn-$1.tar.gz" "$out_dir/cxn-$1.tar.gz.sha256" "$out_dir/cxn-$1.tar.gz.stamp"
+}
+
+# SHA256SUMS and latest.txt are written again below only when every archive
+# passes, so a run that stops early never leaves an older pair behind.
+rm -f "$out_dir/SHA256SUMS" "$out_dir/latest.txt"
+
+# A build keeps another platform's archive only when its stamp is this tag at
+# a clean HEAD, so a subset run never mixes in leftovers from an older build.
+if (( build )); then
+  for p in "${ALL_PLATFORMS[@]}"; do
+    [[ " ${selected[*]} " == *" $p "* ]] && continue
+    a="cxn-$p.tar.gz"
+    [ -e "$out_dir/$a" ] || [ -e "$out_dir/$a.sha256" ] || [ -e "$out_dir/$a.stamp" ] || continue
+    if [ ! -f "$out_dir/$a" ] || [ ! -f "$out_dir/$a.stamp" ] ||
+      [ "$(stamp_field "$out_dir/$a.stamp" tree)" != clean ] ||
+      [ -n "$(stamp_problem "$a")" ]; then
+      printf '==> removing stale %s from %s\n' "$a" "$out_dir"
+      remove_platform_files "$p"
+    fi
+  done
 fi
 
 build_platform() {
@@ -172,6 +262,7 @@ build_platform() {
   archive="cxn-$platform.tar.gz"
 
   printf '==> building %s (%s)\n' "$platform" "$target"
+  remove_platform_files "$platform"
   zig build -Doptimize=ReleaseSafe -Dtarget="$target" -Dcpu=baseline -p "$prefix"
 
   # install copies bytes, so the archived cxn is a regular file even if the
@@ -191,16 +282,20 @@ build_platform() {
   fi | gzip -n -9 >"$out_dir/$archive"
 
   (cd "$out_dir" && sha256_line "$archive" >"$archive.sha256")
+  write_stamp "$archive"
 }
 
 verify_platform() {
-  local platform="$1" archive listing expected dest
+  local platform="$1" archive listing expected dest problem
   archive="cxn-$platform.tar.gz"
   [ -f "$out_dir/$archive" ] || die "missing $out_dir/$archive"
   [ -f "$out_dir/$archive.sha256" ] || die "missing $out_dir/$archive.sha256"
 
   (cd "$out_dir" && [ "$(cat "$archive.sha256")" = "$(sha256_line "$archive")" ]) ||
     die "$archive.sha256 does not match $archive"
+
+  problem="$(stamp_problem "$archive")"
+  [ -z "$problem" ] || die "refusing $out_dir/$archive: $problem. Rebuild it from this commit."
 
   listing="$(tar -tzf "$out_dir/$archive" | LC_ALL=C sort)"
   expected="$(printf '%s\n' "${ARCHIVE_MEMBERS[@]}" | LC_ALL=C sort)"

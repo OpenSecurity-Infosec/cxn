@@ -23,11 +23,13 @@ Never run `git push --tags`. Push one tag at a time by its full ref.
 
 ## Release steps
 
-1. **Bump the version.** Change `pub const version` in `src/constellation/runtime.zig`. It is the only cxn version: `cxn --version`, ACP `agentInfo.version`, `cxn status`, and the release tag all read it. Leave `src/main.zig`'s version alone; it is the upstream `fx` version. Update what hardcodes the old number:
+1. **Bump the version.** Change `pub const version` in `src/constellation/runtime.zig`. It is the only cxn version: `cxn --version`, ACP `agentInfo.version`, `cxn status`, and the release tag all read it. Leave `src/main.zig`'s version alone; it is the upstream `fx` version. `tests/e2e/constellation-harness.test.ts` reads the version from `runtime.zig`, so it needs no change. Update anything else that names the old number. This search, shown for an old version of `0.2.0`, also finds it written as a regular expression, such as `0\.2\.0`:
 
    ```bash
-   grep -rn '0\.2\.0' tests/e2e/constellation-harness.test.ts docs/cxn/README.md
+   git grep -nE '(^|[^0-9.])0\\?\.2\\?\.0($|[^0-9])' -- src tests docs/cxn ':!docs/cxn/CHANGELOG.md'
    ```
+
+   Change the matches that describe the current version, such as `docs/cxn/README.md`. Leave test fixtures that use a fixed example version and notes that say since which version something holds.
 
 2. **Write the notes.** Add a `## X.Y.Z` section to `docs/cxn/CHANGELOG.md`. That section becomes the release notes. Without it, GitHub generates notes from the merged pull requests.
 
@@ -47,7 +49,7 @@ Never run `git push --tags`. Push one tag at a time by its full ref.
    git push origin refs/tags/vX.Y.Z
    ```
 
-6. **Watch `cxn Release`.** It checks that the tag equals `v` plus `runtime.zig`'s version, cross-compiles the four targets on Linux, smoke-tests each archive on a native runner (`scripts/smoke-binary.sh` and `cxn --version`), and then publishes. It creates the release as a draft, uploads every asset, and only then makes it public, so nothing reads a release with missing assets. A rerun after a failed upload resumes the draft. A release that is already public is never changed.
+6. **Watch `cxn Release`.** It checks that the tag equals `v` plus `runtime.zig`'s version, cross-compiles the four targets on Linux, smoke-tests each archive on a native runner (`scripts/smoke-binary.sh` and `cxn --version`), and then publishes. It creates the release as a draft, uploads every asset, and only then makes it public, so nothing reads a release with missing assets. A rerun after a failed upload resumes the draft. A release that is already public is never changed. Each ref has its own run queue, so a dry run or a newer tag cannot cancel this tag's pending run. If the run still shows as cancelled, the tag is not released: re-run it with `gh run rerun <run-id> -R OpenSecurity-Infosec/cxn`.
 
 7. **Check the result:**
 
@@ -65,7 +67,7 @@ git checkout vX.Y.Z
 scripts/cxn-release.sh --publish
 ```
 
-The script refuses when the tree is dirty, when `HEAD` is not tagged `v<version>`, or when the release is already public. It uses the same draft, upload, publish order as the workflow. Pushing the tag also starts the workflow, so cancel that run first if you publish locally. Without `--publish`, the script builds, packages, and verifies, then prints the commands it would run. macOS can smoke-test only its own architecture; the Linux and Intel macOS archives are tested only by the workflow.
+The script refuses when the tree is dirty, when `HEAD` is not tagged `v<version>`, when an archive was not built from this commit, or when the release is already public. It uses the same draft, upload, publish order as the workflow. Pushing the tag also starts the workflow, so cancel that run first if you publish locally. Without `--publish`, the script builds, packages, and verifies, then prints the commands it would run. macOS can smoke-test only its own architecture; the Linux and Intel macOS archives are tested only by the workflow.
 
 ## Asset contract
 
@@ -79,6 +81,14 @@ Every release has exactly these assets. Their names never contain the version, b
 | `SHA256SUMS` | the four `.sha256` lines |
 
 `<platform>` is `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, or `macos-aarch64`.
+
+### Build stamps
+
+Next to each archive, the script also writes `cxn-<platform>.tar.gz.stamp`. It is never uploaded to the release. It records the tag, the commit (`git rev-parse HEAD`), whether the tree was clean, and the archive's SHA-256. The workflow uploads it with the archive between jobs, so the smoke and publish jobs can check it.
+
+The script refuses any archive whose stamp names a different tag or commit or a different SHA-256, or that has no stamp. `--publish` also refuses an archive built from a dirty tree. So `--no-build --publish` cannot publish archives left over from an earlier version.
+
+A build run first deletes `SHA256SUMS`, `latest.txt`, and each other platform's archive whose stamp is not the current tag at a clean `HEAD`. A run that builds only some platforms therefore keeps archives built at this commit and never picks up older ones.
 
 How each target is built:
 
