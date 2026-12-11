@@ -348,6 +348,8 @@ fn containsRefusalErrorCode(detail: []const u8) bool {
         "\"moderation_blocked\"",
         "content_filter",
         "content_policy_violation",
+        "blocked by content filter",
+        "prohibited_content",
         "safety system",
         "usage policies",
         "violates our content policy",

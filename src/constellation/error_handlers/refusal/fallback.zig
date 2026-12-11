@@ -50,24 +50,48 @@ pub const FallbackRunResult = struct {
     }
 };
 
-/// Derives a provider family token from a model slug (`openai/gpt-5.4` -> `openai`,
-/// `xai/grok-4` -> `xai`, `anthropic/claude-sonnet-4.6` -> `anthropic`).
+/// Derives a canonical provider family token from a model slug
+/// (`openai/gpt-5.4` -> `openai`, `antigravity/gemini-3` -> `google`,
+/// `anthropic/claude-sonnet-4.6` -> `anthropic`, `muse-code/muse-1` -> `muse`).
 pub fn inferProviderFamily(model_id: []const u8) []const u8 {
     if (std.mem.findScalar(u8, model_id, '/')) |slash| {
-        const prefix = model_id[0..slash];
-        if (std.ascii.eqlIgnoreCase(prefix, "codex")) return "openai";
-        return prefix;
+        return canonicalProvider(model_id[0..slash]);
     }
-    if (std.ascii.startsWithIgnoreCase(model_id, "gpt-") or std.ascii.startsWithIgnoreCase(model_id, "o1") or std.ascii.startsWithIgnoreCase(model_id, "o3")) return "openai";
+    if (std.ascii.startsWithIgnoreCase(model_id, "gpt-") or
+        std.ascii.startsWithIgnoreCase(model_id, "o1") or
+        std.ascii.startsWithIgnoreCase(model_id, "o3") or
+        std.ascii.startsWithIgnoreCase(model_id, "o4")) return "openai";
     if (std.ascii.startsWithIgnoreCase(model_id, "claude")) return "anthropic";
     if (std.ascii.startsWithIgnoreCase(model_id, "grok")) return "xai";
     if (std.ascii.startsWithIgnoreCase(model_id, "gemini")) return "google";
+    if (std.ascii.startsWithIgnoreCase(model_id, "muse")) return "muse";
     return "unknown";
 }
 
 fn canonicalProvider(raw: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(raw, "codex") or std.ascii.eqlIgnoreCase(raw, "openai")) return "openai";
+    if (std.ascii.eqlIgnoreCase(raw, "codex") or
+        std.ascii.eqlIgnoreCase(raw, "codexruntime") or
+        std.ascii.eqlIgnoreCase(raw, "openai")) return "openai";
+    if (std.ascii.eqlIgnoreCase(raw, "claude") or
+        std.ascii.eqlIgnoreCase(raw, "clauderuntime") or
+        std.ascii.eqlIgnoreCase(raw, "anthropic")) return "anthropic";
+    if (std.ascii.eqlIgnoreCase(raw, "antigravity") or
+        std.ascii.eqlIgnoreCase(raw, "google")) return "google";
+    if (std.ascii.eqlIgnoreCase(raw, "muse") or
+        std.ascii.eqlIgnoreCase(raw, "muse-code")) return "muse";
     return raw;
+}
+
+fn knownModelFamily(entry: catalog.KnownModel) []const u8 {
+    if (entry.owned_by) |owner| {
+        if (owner.len > 0 and
+            !std.ascii.eqlIgnoreCase(owner, "constellation") and
+            !std.ascii.eqlIgnoreCase(owner, "custom"))
+        {
+            return canonicalProvider(owner);
+        }
+    }
+    return canonicalProvider(inferProviderFamily(entry.id));
 }
 
 /// Selects up to `max_candidates` fallback models, preferring distinct upstream
@@ -122,7 +146,7 @@ pub fn selectFallbackCandidates(
         if (needs_tools and !entry.has_tool_use) continue;
         if (std.ascii.eqlIgnoreCase(entry.id, refused_model)) continue;
         if (std.ascii.startsWithIgnoreCase(entry.id, "constellation/")) continue;
-        const fam = canonicalProvider(inferProviderFamily(entry.id));
+        const fam = knownModelFamily(entry);
         if (containsIgnoreCase(seen_families.items, fam)) continue;
         if (containsIgnoreCase(out.items, entry.id)) continue;
         try seen_families.append(alloc, fam);
@@ -135,7 +159,7 @@ pub fn selectFallbackCandidates(
         if (needs_tools and !entry.has_tool_use) continue;
         if (std.ascii.eqlIgnoreCase(entry.id, refused_model)) continue;
         if (std.ascii.startsWithIgnoreCase(entry.id, "constellation/")) continue;
-        const fam = canonicalProvider(inferProviderFamily(entry.id));
+        const fam = knownModelFamily(entry);
         if (std.ascii.eqlIgnoreCase(fam, refused_family)) continue;
         if (containsIgnoreCase(out.items, entry.id)) continue;
         try out.append(alloc, try alloc.dupe(u8, entry.id));
@@ -576,6 +600,35 @@ test "selectFallbackCandidates diversifies across distinct upstream provider fam
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", selected.items[0]);
     try std.testing.expectEqualStrings("xai/grok-4", selected.items[1]);
     try std.testing.expectEqualStrings("muse-code/muse-1", selected.items[2]);
+}
+
+test "selectFallbackCandidates uses router owned_by metadata for aliased models and antigravity/claude/muse families" {
+    const alloc = std.testing.allocator;
+    var cfg = config_mod.ResolvedConfig{
+        .evaluator_model = try alloc.dupe(u8, "constellation/efficient"),
+        .rewriter_model = try alloc.dupe(u8, "constellation/efficient"),
+        .summarizer_model = try alloc.dupe(u8, "constellation/efficient"),
+        .max_fallback_models = 3,
+    };
+    defer cfg.deinit(alloc);
+
+    const models = [_]catalog.KnownModel{
+        .{ .id = @constCast("fast-alias-a"), .owned_by = @constCast("antigravity"), .has_tool_use = true },
+        .{ .id = @constCast("fast-alias-b"), .owned_by = @constCast("google"), .has_tool_use = true },
+        .{ .id = @constCast("work-claude"), .owned_by = @constCast("clauderuntime"), .has_tool_use = true },
+        .{ .id = @constCast("work-muse"), .owned_by = @constCast("muse"), .has_tool_use = true },
+    };
+
+    var selected = try selectFallbackCandidates(alloc, &cfg, &models, "fast-alias-a", "antigravity", true);
+    defer {
+        for (selected.items) |m| alloc.free(m);
+        selected.deinit(alloc);
+    }
+    // `fast-alias-b` shares the `google` family with `antigravity`, so Pass A picks clauderuntime & muse first.
+    try std.testing.expectEqual(@as(usize, 3), selected.items.len);
+    try std.testing.expectEqualStrings("work-claude", selected.items[0]);
+    try std.testing.expectEqualStrings("work-muse", selected.items[1]);
+    try std.testing.expectEqualStrings("fast-alias-b", selected.items[2]);
 }
 
 test "parseJudgeJson validates bounds and rejects malformed responses" {

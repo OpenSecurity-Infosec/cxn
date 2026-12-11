@@ -64,6 +64,7 @@ const LiveFetchResult = struct {
     catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
     raw_body: []u8,
     supports_signaling_v1: bool,
+    supports_refusal_codes_v1: bool = false,
 
     fn deinit(self: *LiveFetchResult, alloc: Allocator) void {
         model_catalog.freeModelCatalog(alloc, &self.catalog);
@@ -131,14 +132,16 @@ fn fetchLiveCatalog(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failed = .{ .category = .malformed_response, .http_status = .ok } };
     };
-    storeProcessCatalogSnapshot(base_url, catalog.items);
+    storeProcessCatalogSnapshotFromJson(base_url, response.body, catalog.items);
     const raw_body = response.body;
     const supports_signaling_v1 = response.supports_signaling_v1;
+    const supports_refusal_codes_v1 = response.supports_refusal_codes_v1;
     response_owned = false;
     return .{ .loaded = .{
         .catalog = catalog,
         .raw_body = raw_body,
         .supports_signaling_v1 = supports_signaling_v1,
+        .supports_refusal_codes_v1 = supports_refusal_codes_v1,
     } };
 }
 
@@ -385,12 +388,14 @@ pub fn cloneCatalogEntries(
 
 pub const KnownModel = struct {
     id: []u8,
+    owned_by: ?[]u8 = null,
     has_tool_use: bool = true,
     has_vision: bool = false,
     has_reasoning: bool = false,
 
     pub fn deinit(self: *KnownModel, alloc: Allocator) void {
         alloc.free(self.id);
+        if (self.owned_by) |o| alloc.free(o);
         self.* = undefined;
     }
 };
@@ -415,6 +420,14 @@ var process_catalog_mutex: std.Io.Mutex = .init;
 var process_catalog: ProcessCatalogSnapshot = .{};
 
 pub fn storeProcessCatalogSnapshot(base_url: []const u8, entries: []const model_catalog.ModelCatalogEntry) void {
+    storeProcessCatalogSnapshotFromJson(base_url, "", entries);
+}
+
+pub fn storeProcessCatalogSnapshotFromJson(
+    base_url: []const u8,
+    raw_json: []const u8,
+    entries: []const model_catalog.ModelCatalogEntry,
+) void {
     const alloc = std.heap.page_allocator;
     const normalized = runtime.normalizeBaseUrl(base_url);
     const url_copy = alloc.dupe(u8, normalized) catch return;
@@ -427,14 +440,23 @@ pub fn storeProcessCatalogSnapshot(base_url: []const u8, entries: []const model_
         alloc.free(url_copy);
         return;
     };
+
+    var owner_map = parseOwnedByMap(alloc, raw_json);
+    defer freeOwnedByMap(alloc, &owner_map);
+
     for (entries) |entry| {
         const id_copy = alloc.dupe(u8, entry.id) catch {
             alloc.free(url_copy);
             freeKnownModels(alloc, &models);
             return;
         };
+        const owned_by_copy: ?[]u8 = if (owner_map.get(entry.id)) |owner|
+            alloc.dupe(u8, owner) catch null
+        else
+            null;
         models.appendAssumeCapacity(.{
             .id = id_copy,
+            .owned_by = owned_by_copy,
             .has_tool_use = entry.has_tool_use,
             .has_vision = entry.has_vision,
             .has_reasoning = entry.has_reasoning,
@@ -449,6 +471,42 @@ pub fn storeProcessCatalogSnapshot(base_url: []const u8, entries: []const model_
         .base_url = url_copy,
         .models = models,
     };
+}
+
+fn parseOwnedByMap(alloc: Allocator, raw_json: []const u8) std.StringHashMapUnmanaged([]u8) {
+    var out: std.StringHashMapUnmanaged([]u8) = .empty;
+    if (raw_json.len == 0) return out;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{}) catch return out;
+    defer parsed.deinit();
+    if (parsed.value != .object) return out;
+    const data_val = parsed.value.object.get("data") orelse return out;
+    if (data_val != .array) return out;
+    for (data_val.array.items) |item| {
+        if (item != .object) continue;
+        const id_val = item.object.get("id") orelse continue;
+        const owner_val = item.object.get("owned_by") orelse continue;
+        if (id_val != .string or owner_val != .string or owner_val.string.len == 0) continue;
+        if (out.contains(id_val.string)) continue;
+        const k = alloc.dupe(u8, id_val.string) catch continue;
+        const v = alloc.dupe(u8, owner_val.string) catch {
+            alloc.free(k);
+            continue;
+        };
+        out.put(alloc, k, v) catch {
+            alloc.free(k);
+            alloc.free(v);
+        };
+    }
+    return out;
+}
+
+fn freeOwnedByMap(alloc: Allocator, map: *std.StringHashMapUnmanaged([]u8)) void {
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        alloc.free(kv.key_ptr.*);
+        alloc.free(kv.value_ptr.*);
+    }
+    map.deinit(alloc);
 }
 
 pub fn clearProcessCatalogSnapshot() void {
@@ -476,8 +534,12 @@ pub fn snapshotKnownModels(
             if (std.mem.eql(u8, cached_url, normalized) and process_catalog.models.items.len > 0) {
                 try out.ensureTotalCapacity(alloc, process_catalog.models.items.len);
                 for (process_catalog.models.items) |item| {
+                    const id_copy = try alloc.dupe(u8, item.id);
+                    errdefer alloc.free(id_copy);
+                    const owned_copy: ?[]u8 = if (item.owned_by) |o| try alloc.dupe(u8, o) else null;
                     out.appendAssumeCapacity(.{
-                        .id = try alloc.dupe(u8, item.id),
+                        .id = id_copy,
+                        .owned_by = owned_copy,
                         .has_tool_use = item.has_tool_use,
                         .has_vision = item.has_vision,
                         .has_reasoning = item.has_reasoning,
@@ -579,12 +641,17 @@ pub fn loadDiskCache(
         v == .bool and v.bool
     else
         false;
+    const supports_refusal_codes_v1 = if (obj.get("supports_refusal_codes_v1")) |v|
+        v == .bool and v.bool
+    else
+        false;
     const updated_at_ms = if (obj.get("updated_at_ms")) |v|
         if (v == .integer) v.integer else 0
     else
         0;
 
     signaling.setRouterSupportsBodySignaling(supports_signaling_v1);
+    signaling.setRouterSupportsRefusalCodes(supports_refusal_codes_v1);
     return .{
         .catalog = catalog,
         .supports_signaling_v1 = supports_signaling_v1,
@@ -627,8 +694,9 @@ fn saveDiskCacheFallible(
     defer out.deinit();
     try out.writer.print("{{\"version\":{d},\"base_url\":", .{cache_schema_version});
     try std.json.Stringify.value(runtime.normalizeBaseUrl(base_url), .{}, &out.writer);
-    try out.writer.print(",\"supports_signaling_v1\":{s},\"updated_at_ms\":{d},\"catalog\":", .{
+    try out.writer.print(",\"supports_signaling_v1\":{s},\"supports_refusal_codes_v1\":{s},\"updated_at_ms\":{d},\"catalog\":", .{
         if (supports_signaling_v1) "true" else "false",
+        if (signaling.routerSupportsRefusalCodes()) "true" else "false",
         io_mod.milliTimestamp(),
     });
     try out.writer.writeAll(trimmed_body);
