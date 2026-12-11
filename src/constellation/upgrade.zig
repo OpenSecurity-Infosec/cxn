@@ -94,7 +94,9 @@ fn runInner(alloc: Allocator, revision: []const u8, format: output_contracts.Out
 /// `cxn` at its root.
 fn install(alloc: Allocator, origin: []const u8, version: []const u8) Error!void {
     const zio = io_mod.getIo();
-    const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
+    // A relative or empty TMPDIR counts as unset: `createDirAbsolute` asserts
+    // an absolute path, and "" would put the temp dir at the filesystem root.
+    const tmp_base: []const u8 = io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
     var rand_buf: [8]u8 = undefined;
     zio.random(&rand_buf);
     const rand_hex = std.fmt.bytesToHex(rand_buf, .lower);

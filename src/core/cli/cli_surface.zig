@@ -2458,7 +2458,9 @@ fn runNonInteractiveWithDeps(
             var rejected_channel: ?[]const u8 = null;
             const opts = parseUpgradeArgs(rest, &rejected_channel) catch |err| {
                 if (rejected_channel) |value| if (!argsContainJson(rest)) {
-                    const line = try alloc.print("fx upgrade: invalid value for --channel: {f}\n", .{text_utils.terminalSafe(value)});
+                    // Downstream hook (cxn): name the binary the user ran.
+                    const binary = if (constellation_runtime.isCxnMode()) "cxn" else "fx";
+                    const line = try alloc.print("{s} upgrade: invalid value for --channel: {f}\n", .{ binary, text_utils.terminalSafe(value) });
                     defer alloc.free(line);
                     try writeStderr(deps, line);
                 };
