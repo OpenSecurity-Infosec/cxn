@@ -32,6 +32,7 @@ const settings_keys = @import("../config/settings_keys.zig");
 const shared_theme = @import("../shared/theme.zig");
 const constellation_runtime = @import("../../constellation/runtime.zig");
 const constellation_profiles = @import("../../constellation/profiles.zig");
+const constellation_release = @import("../../constellation/release.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -2611,6 +2612,13 @@ pub const UpgradeSnapshot = struct {
                     try writeVersionWithPrefix(&out.writer, self.latest);
                 }
                 try out.writer.writeByte('\n');
+                // Downstream hook (cxn): cxn release notes live on its GitHub releases.
+                if (constellation_runtime.isCxnMode()) {
+                    try out.writer.writeAll("notes: ");
+                    try constellation_release.writeNotesUrl(&out.writer, self.latest);
+                    try out.writer.writeByte('\n');
+                    return try out.toOwnedSlice();
+                }
                 const channel = update_target.Channel.parse(self.channel) orelse .stable;
                 if (update_notes.destination(
                     channel,
@@ -2628,7 +2636,8 @@ pub const UpgradeSnapshot = struct {
                 if (std.mem.eql(u8, self.channel, "dev") and self.latest_revision.len > 0) {
                     try out.writer.print("fx dev {s} is already up to date (", .{shortRevision(self.latest_revision)});
                 } else {
-                    try out.writer.writeAll("fx is already up to date (");
+                    // Downstream hook (cxn): name the product being upgraded.
+                    try out.writer.writeAll(if (constellation_runtime.isCxnMode()) "cxn is already up to date (" else "fx is already up to date (");
                 }
                 try writeVersionWithPrefix(&out.writer, self.latest);
                 try out.writer.writeAll(")\n");
@@ -4940,6 +4949,11 @@ pub fn oneOffHeaderMessageStyled(alloc: Allocator, color: bool) ![]u8 {
         build_options.app_version,
         build_options.git_commit,
     );
+    // Downstream hook (cxn): the one-off header names cxn and its version.
+    if (constellation_runtime.isCxnMode()) {
+        if (!color) return alloc.print("cxn v{s} (fx {s})\n", .{ constellation_runtime.version, build_label });
+        return alloc.print("\x1b[1mcxn\x1b[0m v{s} (fx {s})\n", .{ constellation_runtime.version, build_label });
+    }
     if (!color) return alloc.print("𝒇x {s}\n", .{build_label});
     return alloc.print("\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
 }

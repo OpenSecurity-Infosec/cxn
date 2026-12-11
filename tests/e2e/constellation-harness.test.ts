@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1904,3 +1909,220 @@ function startIsolatedCxnTmuxSession(options: {
     },
   };
 }
+
+describe("cxn upgrade from GitHub releases", () => {
+  const RELEASE_REPO_PATH = "/OpenSecurity-Infosec/cxn/releases";
+  const STUB_VERSION = "9.9.9";
+  const STUB_SCRIPT = "#!/bin/sh\necho stub-cxn-9.9.9\n";
+  // The platform strings `upgrade_helpers.platform` produces. The stub serves
+  // the same archive for each, so the test does not branch on the host OS.
+  const ASSET_PATTERN = /^cxn-(linux|macos)-(x86_64|aarch64)\.tar\.gz(\.sha256)?$/;
+
+  function cxnRuntimeVersion(): string {
+    const source = readFileSync(
+      resolve(import.meta.dirname, "../../src/constellation/runtime.zig"),
+      "utf8",
+    );
+    const match = source.match(/^pub const version = "([^"]+)";$/m);
+    if (!match) throw new Error("could not read the cxn runtime version");
+    return match[1]!;
+  }
+
+  function sha256(bytes: Uint8Array): string {
+    return createHash("sha256").update(bytes).digest("hex");
+  }
+
+  // Builds a release tarball laid out like the cxn release contract.
+  // "missing-cxn" ships an `fx` binary instead of `cxn`, which cxn must refuse.
+  function buildArchive(root: string, kind: "good" | "missing-cxn"): Buffer {
+    const artifactDir = join(root, `artifact-${kind}`);
+    mkdirSync(artifactDir, { recursive: true });
+    const binaryName = kind === "good" ? "cxn" : "fx";
+    writeFileSync(join(artifactDir, binaryName), STUB_SCRIPT);
+    chmodSync(join(artifactDir, binaryName), 0o755);
+    writeFileSync(join(artifactDir, "LICENSE"), "stub license\n");
+    writeFileSync(join(artifactDir, "THIRD_PARTY_NOTICES.md"), "stub notices\n");
+    const archivePath = join(root, `cxn-${kind}.tar.gz`);
+    const tar = Bun.spawnSync([
+      "tar",
+      "-czf",
+      archivePath,
+      "-C",
+      artifactDir,
+      binaryName,
+      "LICENSE",
+      "THIRD_PARTY_NOTICES.md",
+    ]);
+    if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    return readFileSync(archivePath);
+  }
+
+  // Mirrors GitHub's release paths, including the 302 from the
+  // `latest/download` alias to the tagged download.
+  function startGithubReleaseStub(
+    root: string,
+    options: { archive: "good" | "missing-cxn"; badChecksum?: boolean },
+  ): { baseUrl: string; requests: string[] } {
+    const archive = buildArchive(root, options.archive);
+    const checksum = options.badChecksum ? sha256(Buffer.from("tampered")) : sha256(archive);
+    const tagPath = `${RELEASE_REPO_PATH}/download/v${STUB_VERSION}`;
+    const requests: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        requests.push(url.pathname);
+        if (url.pathname === `${RELEASE_REPO_PATH}/latest/download/latest.txt`) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `${url.origin}${tagPath}/latest.txt` },
+          });
+        }
+        if (url.pathname === `${tagPath}/latest.txt`) return new Response(`v${STUB_VERSION}`);
+        if (url.pathname.startsWith(`${tagPath}/`)) {
+          const asset = url.pathname.slice(tagPath.length + 1);
+          const match = asset.match(ASSET_PATTERN);
+          if (match && match[3]) {
+            return new Response(`${checksum}  ${asset.slice(0, -".sha256".length)}\n`);
+          }
+          if (match) return new Response(archive);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    cleanupRouters.push(() => server.stop(true));
+    return { baseUrl: `http://127.0.0.1:${server.port}`, requests };
+  }
+
+  // Copies the built cxn into a temp dir, because the upgrade replaces the
+  // running executable.
+  function prepareUpgrade(): { root: string; bin: string; cwd: string; env: Record<string, string> } {
+    const { homeDir, workDir } = makeTempEnv();
+    const root = resolve(homeDir, "..");
+    // The shared fx dev channel preference must not leak into cxn.
+    writeFileSync(join(homeDir, ".fx", "settings.json"), JSON.stringify({ update_channel: "dev" }));
+    const binDir = join(root, "bin");
+    const tmpDir = join(root, "tmp");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(tmpDir, { recursive: true });
+    const bin = join(binDir, "cxn");
+    copyFileSync(CXN_BIN, bin);
+    chmodSync(bin, 0o755);
+    return { root, bin, cwd: workDir, env: cleanEnv({ HOME: homeDir, TMPDIR: tmpDir }) };
+  }
+
+  function runBinary(
+    bin: string,
+    args: string[],
+    options: { cwd: string; env: Record<string, string> },
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolvePromise, reject) => {
+      const child = nodeSpawn(bin, args, {
+        cwd: options.cwd,
+        env: options.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+    });
+  }
+
+  test("cxn upgrade --json installs the newer cxn from the GitHub release", async () => {
+    const { root, bin, cwd, env } = prepareUpgrade();
+    const stub = startGithubReleaseStub(root, { archive: "good" });
+    const result = await runBinary(bin, ["upgrade", "--json"], {
+      cwd,
+      env: { ...env, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl },
+    });
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({
+      kind: "upgrade",
+      current: cxnRuntimeVersion(),
+      latest: STUB_VERSION,
+      status: "upgraded",
+    });
+    expect(readFileSync(bin, "utf8")).toBe(STUB_SCRIPT);
+    expect(statSync(bin).mode & 0o111).not.toBe(0);
+    expect(stub.requests).toContain(`${RELEASE_REPO_PATH}/latest/download/latest.txt`);
+    expect(stub.requests).toContain(`${RELEASE_REPO_PATH}/download/v${STUB_VERSION}/latest.txt`);
+    expect(stub.requests.some((path) => path === "/latest.txt" || path.includes("/fx-"))).toBe(false);
+  }, TIMEOUT);
+
+  test("cxn upgrade text output links the cxn GitHub release notes", async () => {
+    const { root, bin, cwd, env } = prepareUpgrade();
+    const stub = startGithubReleaseStub(root, { archive: "good" });
+    const result = await runBinary(bin, ["upgrade"], {
+      cwd,
+      env: { ...env, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl },
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(`upgraded to v${STUB_VERSION}\n`);
+    expect(result.stdout).toContain(
+      `notes: https://github.com/OpenSecurity-Infosec/cxn/releases/tag/v${STUB_VERSION}\n`,
+    );
+    expect(result.stdout).not.toContain("fx.sh");
+    expect(readFileSync(bin, "utf8")).toBe(STUB_SCRIPT);
+  }, TIMEOUT);
+
+  test("cxn upgrade refuses an archive whose checksum does not match", async () => {
+    const { root, bin, cwd, env } = prepareUpgrade();
+    const before = sha256(readFileSync(bin));
+    const stub = startGithubReleaseStub(root, { archive: "good", badChecksum: true });
+    const result = await runBinary(bin, ["upgrade", "--json"], {
+      cwd,
+      env: { ...env, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl },
+    });
+    expect(result.code).not.toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({
+      kind: "upgrade",
+      error: "downloaded archive failed integrity check",
+    });
+    expect(sha256(readFileSync(bin))).toBe(before);
+  }, TIMEOUT);
+
+  test("cxn upgrade refuses an archive without a cxn binary", async () => {
+    const { root, bin, cwd, env } = prepareUpgrade();
+    const before = sha256(readFileSync(bin));
+    const stub = startGithubReleaseStub(root, { archive: "missing-cxn" });
+    const result = await runBinary(bin, ["upgrade", "--json"], {
+      cwd,
+      env: { ...env, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl },
+    });
+    expect(result.code).not.toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({
+      kind: "upgrade",
+      error: "release archive does not contain an executable cxn binary",
+    });
+    expect(sha256(readFileSync(bin))).toBe(before);
+  }, TIMEOUT);
+
+  test("cxn upgrade rejects the dev channel", async () => {
+    const { root, bin, cwd, env } = prepareUpgrade();
+    const before = sha256(readFileSync(bin));
+    const stub = startGithubReleaseStub(root, { archive: "good" });
+    const runEnv = { ...env, FX_TEST_UPGRADE_BASE_URL: stub.baseUrl };
+
+    const text = await runBinary(bin, ["upgrade", "--channel", "dev"], { cwd, env: runEnv });
+    expect(text.code).toBe(2);
+    expect(text.stderr).toContain("cxn upgrade: the dev channel is not available for cxn");
+
+    const json = await runBinary(bin, ["upgrade", "--channel", "dev", "--json"], { cwd, env: runEnv });
+    expect(json.code).toBe(2);
+    const failure = JSON.parse(json.stdout.trim());
+    expect(failure.kind).toBe("upgrade");
+    expect(String(failure.error)).toContain("dev channel is not available for cxn");
+
+    expect(stub.requests).toEqual([]);
+    expect(sha256(readFileSync(bin))).toBe(before);
+  }, TIMEOUT);
+});

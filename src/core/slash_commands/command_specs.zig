@@ -426,6 +426,13 @@ const cxn_help_notes = [_][]const u8{
     "Set CXN_THEME=<name> (or use /theme) to pick a theme such as constellation-mocha, catppuccin-latte, fx-dark, or a ~/.fx/themes/<name>.json file.",
 };
 
+/// Downstream hook (cxn): help summaries that name cxn in cxn mode, where the
+/// upstream summary names fx. Null keeps the upstream summary.
+fn cxnTopLevelSummary(kind: ?TopLevelKind) ?[]const u8 {
+    if (kind != .upgrade or !constellation_runtime.isCxnMode()) return null;
+    return "Upgrade cxn from its GitHub releases";
+}
+
 pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, kind: TopLevelKind) ![]u8 {
     const spec = topLevelSpec(registry, kind);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -434,7 +441,7 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
     try out.writer.writeAll("fx ");
     try out.writer.writeAll(spec.help_title orelse spec.token);
     try out.writer.writeAll("\n\n");
-    try out.writer.writeAll(spec.summary);
+    try out.writer.writeAll(cxnTopLevelSummary(kind) orelse spec.summary);
     try out.writer.writeAll("\n\nUsage:\n");
     try out.writer.writeAll("  fx ");
     try out.writer.writeAll(spec.usage);
@@ -1567,7 +1574,7 @@ fn maxTopLevelResourceLabelWidth(registry: TopLevelRegistry) usize {
 
 fn writeTopLevelHelpEntry(writer: *std.Io.Writer, registry: TopLevelRegistry, entry: TopLevelHelpEntry, usage_width: usize, columns: usize, style: HelpStyle) !void {
     const spaces = "                                                                ";
-    const summary = entry.summary orelse topLevelSpec(registry, entry.kind.?).summary;
+    const summary = cxnTopLevelSummary(entry.kind) orelse entry.summary orelse topLevelSpec(registry, entry.kind.?).summary;
     if (entry.kind) |kind| {
         if (topLevelSpec(registry, kind).hidden_from_top_level_help) return;
     }
