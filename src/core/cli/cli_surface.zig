@@ -58,6 +58,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const constellation_runtime = @import("../../constellation/runtime.zig");
+const constellation_upgrade = @import("../../constellation/upgrade.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -2450,6 +2451,8 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .upgrade, "upgrade", err, rest);
                 return usage_failure;
             };
+            // Downstream hook (cxn): cxn upgrades from its own GitHub releases.
+            if (constellation_runtime.isCxnMode()) return runCxnUpgrade(alloc, deps, opts, cfg.revision);
 
             var startup = deps.load_startup_state_without_credentials(
                 alloc,
@@ -5052,6 +5055,38 @@ fn parseUpgradeArgs(args: []const [:0]const u8, rejected_channel: *?[]const u8) 
         },
     };
     return options;
+}
+
+/// Downstream hook (cxn): `cxn upgrade` installs from the cxn GitHub releases
+/// through `src/constellation/upgrade.zig`. cxn has only a stable channel, so
+/// `--channel dev` is a usage error and the shared `update_channel` setting is
+/// ignored. Output goes through the same `UpgradeSnapshot` as `fx upgrade`.
+fn runCxnUpgrade(alloc: Allocator, deps: RunDeps, opts: UpgradeOptions, revision: []const u8) !RunResult {
+    if (opts.channel == .dev) {
+        const message = constellation_upgrade.dev_channel_unavailable_message;
+        if (opts.format == .json) {
+            try writeJsonCommandFailureCode(alloc, deps, "upgrade", "InvalidUpgradeArgs", message);
+        } else {
+            try writeStderr(deps, "cxn upgrade: " ++ message ++ "\n");
+        }
+        return usage_failure;
+    }
+    if (opts.format == .text and stdoutIsTerminal(deps)) {
+        const header = try output_contracts.oneOffHeaderMessageStyled(alloc, !terminal_env.colorDisabled());
+        defer alloc.free(header);
+        try writeStdout(deps, header);
+        try writeStdout(deps, "\n");
+    }
+    var result = constellation_upgrade.run(alloc, revision, opts.format);
+    defer result.deinit(alloc);
+    const text = result.snapshot.render(alloc, opts.format) catch {
+        try writeStderr(deps, "cxn upgrade: render failed\n");
+        return .handled_failure;
+    };
+    defer alloc.free(text);
+    try writeStdout(deps, text);
+    if (opts.format == .json) try writeStdout(deps, "\n");
+    return if (result.snapshot.status == .failed) .handled_failure else .handled_success;
 }
 
 /// The line `fx upgrade --channel` prints after saving, so the user knows the
