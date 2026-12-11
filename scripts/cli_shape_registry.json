@@ -487,7 +487,7 @@
     "--print": "Long form of -p, matched only to point to fx ask.",
     "--print=": "Inline form of --print, matched only to point to fx ask.",
     "--no-": "Pairs each --x with --no-x at compile time to build the launch usage line from launch_options; no argument is read.",
-    "--login": "Downstream cxn: the ACP terminal auth spelling that the ACP Registry runs as `cxn --login` and T3 Code appends as `cxn acp --login`, routed to cxn login before any command parser runs.",
+    "--login": "Downstream cxn: an alias of cxn login, accepted as `cxn --login` and `cxn acp --login` and routed by routeLoginArgs before any command parser runs. The terminal auth method in src/constellation/acp_auth.zig advertises args [\"login\"], so the ACP Registry runs `cxn login` and T3 Code runs `cxn acp login`; no client generates `--login`.",
     "--stdin": "Downstream cxn: cxn login's only flag, parsed in src/constellation/login.zig because cxn login replaces fx login's Vercel, Codex, and Grok grammar."
   },
   "run_options": {

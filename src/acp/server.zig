@@ -605,7 +605,9 @@ fn hostManagesRoute(cfg: Config, provider: model_provider.ProviderId) bool {
 /// Downstream hook (cxn): true when the process can run a session, because it
 /// needs no Constellation Router API key or one resolves now. The first key
 /// found after a keyless `initialize` becomes the server's credential and
-/// starts the catalog sync `initialize` skipped.
+/// starts the catalog sync `initialize` skipped. Only that first key is
+/// adopted here: once the server has a credential, a later `cxn login` with
+/// another key takes effect through `authenticate` or a reconnect.
 fn ensureConstellationKey(state: *ServerState, alloc: Allocator) !bool {
     const host_managed = state.cfg.auth_mode == .host_managed;
     if (!constellation_acp_auth.keyRequired(host_managed, state.cfg.credential_override)) return true;
@@ -1746,8 +1748,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
     }
 
     // Downstream hook (cxn): requests that run a session need a Constellation
-    // Router API key, read again on each request so a `cxn login` run in
-    // another process takes effect without a restart.
+    // Router API key. While none is adopted it is read again on each request,
+    // so the first `cxn login` run in another process takes effect without a
+    // restart; a later login with another key needs `authenticate` or a
+    // reconnect.
     if (comptime !host_target.is_wasm) {
         if (constellation_acp_auth.gatesMethod(msg.method) and !try ensureConstellationKey(state, alloc)) {
             return writeConstellationAuthRequired(state, alloc, msg.id);
@@ -3293,8 +3297,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             if (routed_credential == null) {
                 // Downstream hook (cxn): initialize without a key, so the
                 // client can read `authMethods`; session requests answer
-                // "Authentication required" until a key resolves.
-                if (constellation_runtime.isCxnMode()) break :adopt;
+                // "Authentication required" until a key resolves. A legacy
+                // backend probe keeps this error.
+                if (constellation_acp_auth.keylessInitializeAllowed()) break :adopt;
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = credentials.missingCredentialMessageForProvider(state.provider),
@@ -3304,7 +3309,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         };
         if (credential.token.len == 0 and credential.source != .configured) {
             // Downstream hook (cxn): as above.
-            if (constellation_runtime.isCxnMode()) break :adopt;
+            if (constellation_acp_auth.keylessInitializeAllowed()) break :adopt;
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = credentials.missingCredentialMessageForProvider(state.provider),

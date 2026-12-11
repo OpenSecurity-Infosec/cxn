@@ -160,9 +160,19 @@ pub fn primaryEnvApiKeyName() ?[]const u8 {
     return null;
 }
 
+/// The fallback key variable, which `~/.fx/constellation.json` overrides.
+const fallback_api_key_env_name = "CONSTELLATION_ROUTER_API_KEY";
+
+/// `CONSTELLATION_ROUTER_API_KEY` when it is set and no primary key variable
+/// is, so it supplies the key whenever `~/.fx/constellation.json` has none.
+pub fn fallbackEnvApiKeyName() ?[]const u8 {
+    if (primaryEnvApiKeyName() != null) return null;
+    return if (nonEmptyEnv(fallback_api_key_env_name) != null) fallback_api_key_env_name else null;
+}
+
 pub fn resolveApiKey() ?[]const u8 {
     if (resolvePrimaryEnvApiKey()) |value| return value;
-    return nonEmptyEnv("CONSTELLATION_ROUTER_API_KEY");
+    return nonEmptyEnv(fallback_api_key_env_name);
 }
 
 const max_local_config_bytes: usize = 256 * 1024;
@@ -207,7 +217,7 @@ fn resolveApiKeyFromHomeAlloc(
             }
         }
     }
-    if (nonEmptyEnv("CONSTELLATION_ROUTER_API_KEY")) |fallback_key| {
+    if (nonEmptyEnv(fallback_api_key_env_name)) |fallback_key| {
         recordApiKeySource(.env);
         return try alloc.dupe(u8, fallback_key);
     }
@@ -228,6 +238,36 @@ pub fn readConstellationConfigAlloc(alloc: Allocator, home: []const u8) Allocato
     const path = try constellationConfigPathAlloc(alloc, home);
     defer alloc.free(path);
     return readConfigFileAlloc(alloc, path);
+}
+
+/// What `readConstellationConfigStrictAlloc` found at
+/// `<home>/.fx/constellation.json`.
+pub const ConfigFileRead = union(enum) {
+    missing,
+    /// The open or read failed, or the path is not a regular file.
+    unreadable,
+    /// The file reaches the 256 KiB limit.
+    too_large,
+    /// The file's bytes, which can hold the API key. The caller frees them
+    /// with `secret.zeroAndFree`.
+    bytes: []u8,
+};
+
+/// Reads `<home>/.fx/constellation.json` for a command that rewrites it, so
+/// that a file that exists but cannot be read is never treated as missing and
+/// replaced with one that drops its other settings. An allocation failure
+/// reads as unreadable. Runtime key loading keeps the lenient
+/// `readConstellationConfigAlloc`.
+pub fn readConstellationConfigStrictAlloc(alloc: Allocator, home: []const u8) Allocator.Error!ConfigFileRead {
+    const path = try constellationConfigPathAlloc(alloc, home);
+    defer alloc.free(path);
+    return switch (io_mod.readRegularFile(alloc, path, max_local_config_bytes)) {
+        .missing => .missing,
+        .unreadable => .unreadable,
+        .too_large => .too_large,
+        // `readRegularFile` returns the buffer `readFileToEnd` allocated.
+        .bytes => |bytes| .{ .bytes = @constCast(bytes) },
+    };
 }
 
 /// Replaces `<home>/.fx/constellation.json` with `bytes` through a temp file
@@ -633,4 +673,32 @@ test "resolveApiKeyFromHomeAlloc loads local constellation.json config" {
     defer secret.zeroAndFree(alloc, from_fx);
     try std.testing.expectEqualStrings("cxn-local-secret-456", from_fx);
     try std.testing.expectEqualStrings("~/.fx/constellation.json", activeApiKeySourceLabel());
+}
+
+test "constellation.runtime strict config read tells a missing file from one it cannot read" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    try std.testing.expect((try readConstellationConfigStrictAlloc(alloc, home)) == .missing);
+
+    // A directory in place of the file cannot be read, even by root.
+    try tmp.dir.createDirPath(io, ".fx/constellation.json");
+    try std.testing.expect((try readConstellationConfigStrictAlloc(alloc, home)) == .unreadable);
+    try std.testing.expect((try readConstellationConfigAlloc(alloc, home)) == null);
+    try tmp.dir.deleteDir(io, ".fx/constellation.json");
+
+    const oversized = try alloc.alloc(u8, max_local_config_bytes);
+    defer alloc.free(oversized);
+    @memset(oversized, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/constellation.json", .data = oversized });
+    try std.testing.expect((try readConstellationConfigStrictAlloc(alloc, home)) == .too_large);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/constellation.json", .data = "{\"api_key\":\"k\"}" });
+    const read = try readConstellationConfigStrictAlloc(alloc, home);
+    defer if (read == .bytes) secret.zeroAndFree(alloc, read.bytes);
+    try std.testing.expectEqualStrings("{\"api_key\":\"k\"}", read.bytes);
 }
