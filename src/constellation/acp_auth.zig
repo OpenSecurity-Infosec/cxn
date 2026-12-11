@@ -52,10 +52,28 @@ pub fn clientSupportsTerminalAuth(capabilities: std.json.Value) bool {
 /// agent-run `authenticate` that could collect a key), so every other client
 /// gets `[]` and relies on CXN_API_KEY or ~/.fx/constellation.json. The
 /// method is offered even when a key already resolves, so a person can sign in
-/// again with another key. A host-managed process never needs a key.
+/// again with another key. A host-managed process never needs a key, and a
+/// legacy backend probe (`runtime.isNonConstellationBackendProbe`) can never
+/// use one, so neither is offered a sign-in.
 pub fn authMethodsJson(cxn_mode: bool, host_managed: bool, client_terminal_auth: bool) []const u8 {
-    if (!cxn_mode or host_managed or !client_terminal_auth) return no_methods_json;
+    return authMethodsFor(cxn_mode, host_managed, client_terminal_auth, runtime.isNonConstellationBackendProbe());
+}
+
+fn authMethodsFor(cxn_mode: bool, host_managed: bool, client_terminal_auth: bool, backend_probe: bool) []const u8 {
+    if (!cxn_mode or host_managed or !client_terminal_auth or backend_probe) return no_methods_json;
     return terminal_methods_json;
+}
+
+/// True when `initialize` may succeed without a credential so the client can
+/// read `authMethods`. A legacy backend probe (`FX_PROVIDER=codex` or `grok`)
+/// resolves no credential however a person signs in, so its `initialize`
+/// keeps failing with the missing-credential error, as before sign-in existed.
+pub fn keylessInitializeAllowed() bool {
+    return keylessInitializeAllowedFor(runtime.isCxnMode(), runtime.isNonConstellationBackendProbe());
+}
+
+fn keylessInitializeAllowedFor(cxn_mode: bool, backend_probe: bool) bool {
+    return cxn_mode and !backend_probe;
 }
 
 /// ACP requests that run or restore a session, which cannot work without a
@@ -81,11 +99,14 @@ pub fn keyRequired(host_managed: bool, credential_override: ?[]const u8) bool {
 }
 
 /// True when a key is required and none resolves now. It reads the key file
-/// on every call, so a `cxn login` that another process ran, such as the
-/// terminal T3 Code opens, takes effect without a restart.
+/// on every call, so while the process has no key, the first `cxn login` that
+/// another process runs, such as the terminal T3 Code opens, takes effect
+/// without a restart. Once a key is adopted, a later login with another key
+/// needs an `authenticate` call or a reconnect. A legacy backend probe never
+/// gets a Constellation credential, so its key always counts as missing.
 pub fn keyMissing(alloc: Allocator, host_managed: bool, credential_override: ?[]const u8) bool {
     if (!keyRequired(host_managed, credential_override)) return false;
-    return !runtime.hasConfiguredApiKey(alloc);
+    return runtime.isNonConstellationBackendProbe() or !runtime.hasConfiguredApiKey(alloc);
 }
 
 pub const AuthenticateRequest = union(enum) {
@@ -158,7 +179,9 @@ test "constellation.acp_auth advertises the terminal method only in cxn mode to 
     try std.testing.expectEqualStrings("[]", authMethodsJson(false, false, true));
     try std.testing.expectEqualStrings("[]", authMethodsJson(true, true, true));
     try std.testing.expectEqualStrings("[]", authMethodsJson(true, false, false));
-    const methods = authMethodsJson(true, false, true);
+    try std.testing.expectEqualStrings("[]", authMethodsFor(true, false, true, true));
+    try std.testing.expectEqualStrings(terminal_methods_json, authMethodsFor(true, false, true, false));
+    const methods = authMethodsFor(true, false, true, false);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, methods, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
@@ -168,6 +191,13 @@ test "constellation.acp_auth advertises the terminal method only in cxn mode to 
     try std.testing.expectEqualStrings("login", method.get("args").?.array.items[0].string);
     try std.testing.expect(method.get("name").?.string.len > 0);
     try std.testing.expectEqual(@as(usize, 0), method.get("env").?.object.count());
+}
+
+test "constellation.acp_auth keeps the missing-credential error for legacy backend probes" {
+    try std.testing.expect(keylessInitializeAllowedFor(true, false));
+    try std.testing.expect(!keylessInitializeAllowedFor(true, true));
+    try std.testing.expect(!keylessInitializeAllowedFor(false, false));
+    try std.testing.expect(!keylessInitializeAllowedFor(false, true));
 }
 
 test "constellation.acp_auth gates only session-running requests" {

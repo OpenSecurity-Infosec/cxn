@@ -69,11 +69,13 @@ fn isLoginToken(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "login") or std.mem.eql(u8, arg, "--login");
 }
 
-/// Routes cxn's other spellings of login to `login`: `--login ...`, which the
-/// ACP Registry runs in place of the launch args, and `acp login` or
-/// `acp ... --login`, which T3 Code runs by appending the method's args to
-/// `cxn acp`. Returns `args` unchanged otherwise, or when the routed list does
-/// not fit in `buf`, where the result lives.
+/// Routes cxn's other spellings of login to `login`. The terminal method in
+/// `acp_auth.zig` advertises args `["login"]`, so the ACP Registry, which runs
+/// them in place of the launch args, runs `cxn login`, and T3 Code, which
+/// appends them to `cxn acp`, runs `cxn acp login`, routed here. `--login ...`
+/// and `acp ... --login` are extra aliases no client generates. Returns `args`
+/// unchanged otherwise, or when the routed list does not fit in `buf`, where
+/// the result lives.
 pub fn routeLoginArgs(args: []const [:0]const u8, buf: [][:0]const u8) []const [:0]const u8 {
     if (args.len == 0) return args;
     const token_index: usize = if (std.mem.eql(u8, args[0], "--login"))
@@ -160,9 +162,16 @@ fn writeErrFmt(alloc: Allocator, deps: Deps, comptime fmt: []const u8, args: any
     try writeErr(deps, text);
 }
 
-fn warnIfEnvKeyWins(alloc: Allocator, deps: Deps, command: []const u8) !void {
+fn warnIfEnvKeyWins(alloc: Allocator, deps: Deps) !void {
     const name = runtime.primaryEnvApiKeyName() orelse return;
-    try writeErrFmt(alloc, deps, "{s}: warning: {s} is set and takes precedence over " ++ runtime.config_file_display_path ++ "\n", .{ command, name });
+    try writeErrFmt(alloc, deps, "cxn login: warning: {s} is set and takes precedence over " ++ runtime.config_file_display_path ++ "\n", .{name});
+}
+
+/// After logout the file holds no key, so a primary key variable or the
+/// `CONSTELLATION_ROUTER_API_KEY` fallback still signs cxn in.
+fn warnIfEnvKeyRemains(alloc: Allocator, deps: Deps) !void {
+    const name = runtime.primaryEnvApiKeyName() orelse runtime.fallbackEnvApiKeyName() orelse return;
+    try writeErrFmt(alloc, deps, "cxn logout: warning: {s} is set, so cxn still has a Constellation Router API key; unset it to sign out\n", .{name});
 }
 
 /// Reads one line from standard input. Caller owns the bytes and frees them
@@ -191,7 +200,9 @@ pub fn runLogin(alloc: Allocator, args: []const [:0]const u8, deps: Deps) !Outco
         if (std.mem.eql(u8, arg, "--stdin")) {
             from_stdin = true;
         } else {
-            try writeErrFmt(alloc, deps, "cxn login: unknown argument {s}\n" ++ login_usage, .{arg});
+            // The value is never printed: a mistaken `cxn login "$KEY"` would
+            // copy the key into a log.
+            try writeErr(deps, "cxn login: unexpected argument; the key is read from a hidden prompt or `--stdin`\n" ++ login_usage);
             return .usage;
         }
     }
@@ -199,6 +210,9 @@ pub fn runLogin(alloc: Allocator, args: []const [:0]const u8, deps: Deps) !Outco
         try writeErr(deps, "cxn login: HOME is not set, so there is nowhere to save the key\n");
         return .failure;
     };
+    // Fail before asking for a key that could not be saved. `saveKey` reads
+    // the file again and refuses the same way.
+    if (!try configRewritable(alloc, deps, home, "cxn login")) return .failure;
 
     const raw_key = if (from_stdin)
         readStdinLine(alloc) catch |err| {
@@ -239,30 +253,69 @@ pub fn runLogin(alloc: Allocator, args: []const [:0]const u8, deps: Deps) !Outco
 
     if (!try saveKey(alloc, deps, home, key, "cxn login")) return .failure;
     try writeOut(deps, "Saved the Constellation Router API key to " ++ runtime.config_file_display_path ++ ".\n");
-    try warnIfEnvKeyWins(alloc, deps, "cxn login");
+    try warnIfEnvKeyWins(alloc, deps);
     return .success;
 }
 
 pub fn runLogout(alloc: Allocator, args: []const [:0]const u8, deps: Deps) !Outcome {
     if (args.len > 0) {
-        try writeErrFmt(alloc, deps, "cxn logout: unknown argument {s}\n" ++ logout_usage, .{args[0]});
+        try writeErr(deps, "cxn logout: takes no arguments\n" ++ logout_usage);
         return .usage;
     }
     const home = homeDir() orelse {
         try writeErr(deps, "cxn logout: HOME is not set\n");
         return .failure;
     };
-    const existing = try runtime.readConstellationConfigAlloc(alloc, home);
-    defer if (existing) |bytes| secret.zeroAndFree(alloc, bytes);
-    if (existing == null or !hasSavedKey(alloc, existing.?)) {
+    return logoutAt(alloc, deps, home);
+}
+
+fn logoutAt(alloc: Allocator, deps: Deps, home: []const u8) !Outcome {
+    const read = try runtime.readConstellationConfigStrictAlloc(alloc, home);
+    const has_key = switch (read) {
+        .missing => false,
+        .unreadable, .too_large => {
+            try reportUnreadableConfig(alloc, deps, read, "cxn logout");
+            return .failure;
+        },
+        .bytes => |bytes| has: {
+            defer secret.zeroAndFree(alloc, bytes);
+            break :has hasSavedKey(alloc, bytes);
+        },
+    };
+    if (!has_key) {
         try writeOut(deps, "No Constellation Router API key is saved in " ++ runtime.config_file_display_path ++ ".\n");
-        try warnIfEnvKeyWins(alloc, deps, "cxn logout");
+        try warnIfEnvKeyRemains(alloc, deps);
         return .success;
     }
     if (!try saveKey(alloc, deps, home, null, "cxn logout")) return .failure;
     try writeOut(deps, "Removed the Constellation Router API key from " ++ runtime.config_file_display_path ++ ".\n");
-    try warnIfEnvKeyWins(alloc, deps, "cxn logout");
+    try warnIfEnvKeyRemains(alloc, deps);
     return .success;
+}
+
+/// False, after reporting why, when the config file exists but cannot be read.
+fn configRewritable(alloc: Allocator, deps: Deps, home: []const u8, command: []const u8) !bool {
+    const read = try runtime.readConstellationConfigStrictAlloc(alloc, home);
+    switch (read) {
+        .missing => return true,
+        .unreadable, .too_large => {
+            try reportUnreadableConfig(alloc, deps, read, command);
+            return false;
+        },
+        .bytes => |bytes| {
+            secret.zeroAndFree(alloc, bytes);
+            return true;
+        },
+    }
+}
+
+/// Reports a config file that exists but that `read` could not load.
+fn reportUnreadableConfig(alloc: Allocator, deps: Deps, read: runtime.ConfigFileRead, command: []const u8) !void {
+    const reason = switch (read) {
+        .too_large => "is 256 KiB or larger",
+        else => "cannot be read",
+    };
+    try writeErrFmt(alloc, deps, "{s}: " ++ runtime.config_file_display_path ++ " exists but {s}; nothing was changed. Fix or remove it first\n", .{ command, reason });
 }
 
 fn hasSavedKey(alloc: Allocator, bytes: []const u8) bool {
@@ -273,9 +326,18 @@ fn hasSavedKey(alloc: Allocator, bytes: []const u8) bool {
 }
 
 /// Writes `key` (or removes the saved key when null) into the config file,
-/// keeping its other fields. Reports a failure and returns false.
+/// keeping its other fields. Reports a failure and returns false, leaving a
+/// file it cannot read or parse untouched.
 fn saveKey(alloc: Allocator, deps: Deps, home: []const u8, key: ?[]const u8, command: []const u8) !bool {
-    const existing = try runtime.readConstellationConfigAlloc(alloc, home);
+    const read = try runtime.readConstellationConfigStrictAlloc(alloc, home);
+    const existing: ?[]u8 = switch (read) {
+        .missing => null,
+        .unreadable, .too_large => {
+            try reportUnreadableConfig(alloc, deps, read, command);
+            return false;
+        },
+        .bytes => |bytes| bytes,
+    };
     defer if (existing) |bytes| secret.zeroAndFree(alloc, bytes);
     const merged = mergeApiKey(alloc, existing, key) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -391,4 +453,148 @@ test "constellation.login writes a private config file and keeps other fields" {
     defer file.close(io);
     const stat = try file.stat(io);
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+const TestOutput = struct {
+    stdout: std.ArrayList(u8) = .empty,
+    stderr: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *TestOutput) void {
+        self.stdout.deinit(std.testing.allocator);
+        self.stderr.deinit(std.testing.allocator);
+    }
+
+    fn deps(self: *TestOutput) Deps {
+        return .{
+            .stdout_ctx = &self.stdout,
+            .stderr_ctx = &self.stderr,
+            .write_stdout = append,
+            .write_stderr = append,
+            .read_masked_key = noMaskedKey,
+            .terminal_available = noTerminal,
+        };
+    }
+
+    fn append(ctx: ?*anyopaque, text: []const u8) anyerror!void {
+        const list: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx.?));
+        try list.appendSlice(std.testing.allocator, text);
+    }
+
+    fn noMaskedKey(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque) anyerror![]u8 {
+        return error.NoTerminal;
+    }
+
+    fn noTerminal(_: ?*anyopaque) bool {
+        return false;
+    }
+};
+
+fn expectConfigBytes(dir: std.Io.Dir, want: []const u8) !void {
+    const io = io_mod.getIo();
+    var file = try dir.openFile(io, ".fx/constellation.json", .{});
+    defer file.close(io);
+    const got = try io_mod.readFileToEnd(std.testing.allocator, &file, 1024 * 1024);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "constellation.login never echoes an argument, which can be a key" {
+    var out: TestOutput = .{};
+    defer out.deinit();
+    try std.testing.expectEqual(Outcome.usage, try runLogin(std.testing.allocator, &.{"sk-live-secret"}, out.deps()));
+    try std.testing.expectEqual(Outcome.usage, try runLogout(std.testing.allocator, &.{"sk-live-secret"}, out.deps()));
+    try std.testing.expect(std.mem.find(u8, out.stderr.items, "sk-live-secret") == null);
+    try std.testing.expect(std.mem.find(u8, out.stderr.items, login_usage) != null);
+    try std.testing.expect(std.mem.find(u8, out.stderr.items, logout_usage) != null);
+    try std.testing.expectEqual(@as(usize, 0), out.stdout.items.len);
+}
+
+test "constellation.login refuses to rewrite a config file it cannot read" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Too large: the key and other settings past the limit stay as written.
+    const oversized = try alloc.alloc(u8, 300 * 1024);
+    defer alloc.free(oversized);
+    @memset(oversized, ' ');
+    const head = "{\"api_key\":\"old\",\"error_handling\":{\"max_recovery_attempts\":5}";
+    @memcpy(oversized[0..head.len], head);
+    oversized[oversized.len - 1] = '}';
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/constellation.json", .data = oversized });
+    {
+        var out: TestOutput = .{};
+        defer out.deinit();
+        try std.testing.expect(!try saveKey(alloc, out.deps(), home, "new", "cxn login"));
+        try std.testing.expectEqual(Outcome.failure, try logoutAt(alloc, out.deps(), home));
+        try std.testing.expect(std.mem.find(u8, out.stderr.items, "cxn login: ~/.fx/constellation.json exists but is 256 KiB or larger; nothing was changed") != null);
+        try std.testing.expect(std.mem.find(u8, out.stderr.items, "cxn logout: ~/.fx/constellation.json exists but is 256 KiB or larger; nothing was changed") != null);
+        try std.testing.expectEqual(@as(usize, 0), out.stdout.items.len);
+    }
+    try expectConfigBytes(tmp.dir, oversized);
+
+    // Unreadable: a directory where the file should be.
+    try tmp.dir.deleteFile(io, ".fx/constellation.json");
+    try tmp.dir.createDirPath(io, ".fx/constellation.json");
+    {
+        var out: TestOutput = .{};
+        defer out.deinit();
+        try std.testing.expect(!try configRewritable(alloc, out.deps(), home, "cxn login"));
+        try std.testing.expect(!try saveKey(alloc, out.deps(), home, "new", "cxn login"));
+        try std.testing.expectEqual(Outcome.failure, try logoutAt(alloc, out.deps(), home));
+        try std.testing.expect(std.mem.find(u8, out.stderr.items, "cxn logout: ~/.fx/constellation.json exists but cannot be read; nothing was changed") != null);
+    }
+    try tmp.dir.deleteDir(io, ".fx/constellation.json");
+
+    // Unreadable: a file with no read permission, which root can still read.
+    if (comptime @import("builtin").target.os.tag == .windows) return;
+    const settings = "{\"api_key\":\"old\",\"error_handling\":{\"max_recovery_attempts\":5}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/constellation.json", .data = settings });
+    try tmp.dir.setFilePermissions(io, ".fx/constellation.json", .fromMode(0o000), .{});
+    const still_readable = switch (try runtime.readConstellationConfigStrictAlloc(alloc, home)) {
+        .bytes => |bytes| readable: {
+            secret.zeroAndFree(alloc, bytes);
+            break :readable true;
+        },
+        else => false,
+    };
+    if (!still_readable) {
+        var out: TestOutput = .{};
+        defer out.deinit();
+        try std.testing.expect(!try saveKey(alloc, out.deps(), home, "new", "cxn login"));
+        try std.testing.expectEqual(Outcome.failure, try logoutAt(alloc, out.deps(), home));
+        try std.testing.expect(std.mem.find(u8, out.stderr.items, "cxn login: ~/.fx/constellation.json exists but cannot be read; nothing was changed") != null);
+    }
+    try tmp.dir.setFilePermissions(io, ".fx/constellation.json", .fromMode(0o600), .{});
+    try expectConfigBytes(tmp.dir, settings);
+}
+
+test "constellation.login logout removes only the key" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    {
+        var out: TestOutput = .{};
+        defer out.deinit();
+        try std.testing.expectEqual(Outcome.success, try logoutAt(alloc, out.deps(), home));
+        try std.testing.expectEqualStrings("No Constellation Router API key is saved in ~/.fx/constellation.json.\n", out.stdout.items);
+    }
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/constellation.json", .data = "{\"api_key\":\"old\",\"error_handling\":{\"max_recovery_attempts\":5}}" });
+    {
+        var out: TestOutput = .{};
+        defer out.deinit();
+        try std.testing.expectEqual(Outcome.success, try logoutAt(alloc, out.deps(), home));
+        try std.testing.expectEqualStrings("Removed the Constellation Router API key from ~/.fx/constellation.json.\n", out.stdout.items);
+        try std.testing.expect(try configRewritable(alloc, out.deps(), home, "cxn login"));
+    }
+    try expectConfigBytes(tmp.dir, "{\n  \"error_handling\": {\n    \"max_recovery_attempts\": 5\n  }\n}\n");
 }
