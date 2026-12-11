@@ -36,6 +36,7 @@ const server = @import("server.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const sessions = @import("sessions.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_acp_auth = @import("../constellation/acp_auth.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
@@ -1164,6 +1165,11 @@ pub fn handlePrompt(
         .rpc_error = no_active_session_rpc_error,
     };
     if (!try server.selectCredentialForProvider(state, session.provider)) {
+        // Downstream hook (cxn): ACP's "Authentication required".
+        if (constellation_runtime.isCxnMode()) return .{ .rpc_error = .{
+            .code = constellation_acp_auth.auth_required_code,
+            .message = constellation_acp_auth.auth_required_message,
+        } };
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
             .message = credentials.missingCredentialMessageForProvider(session.provider),

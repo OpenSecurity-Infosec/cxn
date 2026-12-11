@@ -276,6 +276,8 @@ pub const AgentCapabilities = struct {
     mcp_over_acp: bool = false,
     /// Speaks MCP's HTTP+SSE transport (2024-11-05), which fx's MCP engine doesn't.
     mcp_sse: bool = true,
+    /// Downstream hook (cxn): the `authMethods` JSON array. fx lists none.
+    auth_methods_json: []const u8 = "[]",
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
@@ -303,7 +305,9 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     const agent_version = if (constellation_runtime.isCxnMode()) constellation_runtime.version else build_options.app_version;
     try writeJsonStr(agent_version, w);
     try w.writeAll("},");
-    try w.writeAll("\"authMethods\":[]}");
+    try w.writeAll("\"authMethods\":");
+    try w.writeAll(capabilities.auth_methods_json);
+    try w.writeByte('}');
 }
 
 pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason) !void {

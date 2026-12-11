@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1904,3 +1907,250 @@ function startIsolatedCxnTmuxSession(options: {
     },
   };
 }
+
+describe("cxn Constellation sign-in over ACP and the login command", () => {
+  const FX_BIN = resolve(import.meta.dirname, "../../zig-out/bin/fx");
+  // Nothing listens on the discard port, so router calls fail at connect.
+  const DEAD_ROUTER_URL = "http://127.0.0.1:9/api/v1";
+  const AUTH_REQUIRED = -32000;
+  const REGISTRY_VALIDATOR_INITIALIZE = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: 1,
+      clientInfo: { name: "ACP Registry Validator", version: "1.0.0" },
+      clientCapabilities: {
+        terminal: true,
+        fs: { readTextFile: true, writeTextFile: true },
+        _meta: { terminal_output: true, "terminal-auth": true },
+      },
+    },
+  };
+  const TERMINAL_METHOD = {
+    id: "cxn-login",
+    name: "Constellation API key",
+    description: "Paste a Constellation Router API key; cxn saves it to ~/.fx/constellation.json",
+    type: "terminal",
+    args: ["login"],
+    env: {},
+  };
+
+  function emptyHome(): { homeDir: string; workDir: string } {
+    const root = mkdtempSync(join(tmpdir(), "cxn-auth-"));
+    cleanupDirs.push(root);
+    const homeDir = join(root, "home");
+    const workDir = join(root, "work");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    return { homeDir, workDir };
+  }
+
+  function signedOutEnv(homeDir: string): Record<string, string> {
+    return cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: DEAD_ROUTER_URL });
+  }
+
+  function startAcp(workDir: string, env: Record<string, string>): AcpClient {
+    const client = new AcpClient(workDir, env);
+    cleanupClients.push(client);
+    return client;
+  }
+
+  function runWithStdin(
+    bin: string,
+    args: string[],
+    input: string,
+    options: { cwd: string; env: Record<string, string> },
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolvePromise, reject) => {
+      const child = nodeSpawn(bin, args, { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+      child.stdin!.end(input);
+    });
+  }
+
+  // Sends one request and resolves with the first stdout line, the way the
+  // ACP Registry's auth check reads it.
+  function firstResponseLine(
+    bin: string,
+    args: string[],
+    request: unknown,
+    options: { cwd: string; env: Record<string, string> },
+  ): Promise<string> {
+    return new Promise((resolvePromise, reject) => {
+      const child = nodeSpawn(bin, args, { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      let done = false;
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+        const newline = stdout.indexOf("\n");
+        if (newline >= 0 && !done) {
+          done = true;
+          child.kill("SIGTERM");
+          resolvePromise(stdout.slice(0, newline));
+        }
+      });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (!done) reject(new Error(`exited with ${code} before a response; stderr=${stderr}`));
+      });
+      child.stdin!.write(JSON.stringify(request) + "\n");
+    });
+  }
+
+  function configPath(homeDir: string): string {
+    return join(homeDir, ".fx", "constellation.json");
+  }
+
+  test("cxn acp initializes without a key and advertises the terminal login only to capable clients", async () => {
+    const { homeDir, workDir } = emptyHome();
+    const capabilityCases: Array<{ caps: Record<string, unknown>; terminal: boolean }> = [
+      { caps: { _meta: { "terminal-auth": true } }, terminal: true },
+      { caps: { auth: { terminal: true } }, terminal: true },
+      { caps: { auth: { terminal: {} } }, terminal: true },
+      { caps: { terminal: true, auth: { terminal: false } }, terminal: false },
+      { caps: {}, terminal: false },
+    ];
+    for (const { caps, terminal } of capabilityCases) {
+      const client = startAcp(workDir, signedOutEnv(homeDir));
+      const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: caps });
+      expect(init.error).toBeUndefined();
+      expect(init.result.agentInfo.name).toBe("cxn");
+      expect(init.result.authMethods).toEqual(terminal ? [TERMINAL_METHOD] : []);
+    }
+
+    const client = startAcp(workDir, signedOutEnv(homeDir));
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } });
+    const created = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+    expect(created.error.code).toBe(AUTH_REQUIRED);
+    expect(created.error.message).toContain("cxn login");
+    const listed = await client.request("session/list", {});
+    expect(listed.error).toBeUndefined();
+    const unknown = await client.request("authenticate", { methodId: "not-a-method" });
+    expect(unknown.error.code).toBe(-32602);
+    const stillSignedOut = await client.request("authenticate", { methodId: "cxn-login" });
+    expect(stillSignedOut.error.code).toBe(AUTH_REQUIRED);
+  }, TIMEOUT);
+
+  test("cxn acp answers the ACP Registry validator's initialize from an empty home", async () => {
+    const { homeDir, workDir } = emptyHome();
+    const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", TERM: "dumb", HOME: homeDir };
+    const line = await firstResponseLine(CXN_BIN, ["acp"], REGISTRY_VALIDATOR_INITIALIZE, { cwd: workDir, env });
+    const response = JSON.parse(line);
+    expect(response.id).toBe(1);
+    expect(response.error).toBeUndefined();
+    expect(response.result.authMethods).toEqual([TERMINAL_METHOD]);
+  }, TIMEOUT);
+
+  test("cxn login --stdin saves a private key file, keeps other settings, and unlocks running sessions", async () => {
+    const { homeDir, workDir } = emptyHome();
+    const env = signedOutEnv(homeDir);
+
+    // Started signed out, as T3 Code's runtime is when it offers sign-in.
+    const client = startAcp(workDir, env);
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } });
+    const refused = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+    expect(refused.error.code).toBe(AUTH_REQUIRED);
+
+    mkdirSync(join(homeDir, ".fx"), { recursive: true });
+    writeFileSync(
+      configPath(homeDir),
+      JSON.stringify({
+        secondary_models: { evaluator: "constellation/smart" },
+        error_handling: { handle_refusals: true, max_recovery_attempts: 3 },
+      }),
+      { mode: 0o644 },
+    );
+    const login = await runWithStdin(CXN_BIN, ["login", "--stdin"], "cxn-test-key\n", { cwd: workDir, env });
+    expect(login.code).toBe(0);
+    expect(login.stdout).toContain("Saved the Constellation Router API key");
+    expect(login.stderr).toContain("could not check the key");
+    expect(statSync(configPath(homeDir)).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(configPath(homeDir), "utf8"))).toEqual({
+      api_key: "cxn-test-key",
+      secondary_models: { evaluator: "constellation/smart" },
+      error_handling: { handle_refusals: true, max_recovery_attempts: 3 },
+    });
+
+    // T3 Code appends the method's args to `cxn acp`; the registry runs them alone.
+    for (const args of [["acp", "login", "--stdin"], ["--login", "--stdin"]]) {
+      const again = await runWithStdin(CXN_BIN, args, "cxn-test-key\n", { cwd: workDir, env });
+      expect(again.code).toBe(0);
+    }
+
+    // The running process picks the key up without a restart or `authenticate`.
+    const created = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+    if (created.error) {
+      expect(created.error.code).not.toBe(AUTH_REQUIRED);
+    } else {
+      expect(typeof created.result.sessionId).toBe("string");
+    }
+
+    const logout = await runCxn(["logout"], { cwd: workDir, env });
+    expect(logout.code).toBe(0);
+    expect(statSync(configPath(homeDir)).mode & 0o777).toBe(0o600);
+    const afterLogout = JSON.parse(readFileSync(configPath(homeDir), "utf8"));
+    expect(afterLogout.api_key).toBeUndefined();
+    expect(afterLogout.error_handling.max_recovery_attempts).toBe(3);
+
+    const signedOut = startAcp(workDir, env);
+    await signedOut.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const refusedAgain = await signedOut.request("session/new", { cwd: workDir, mcpServers: [] });
+    expect(refusedAgain.error.code).toBe(AUTH_REQUIRED);
+  }, TIMEOUT);
+
+  test("cxn login keeps a key the router rejects out of the file, and its help names Constellation", async () => {
+    const { homeDir, workDir } = emptyHome();
+    const router = startStubConstellationRouter({ expectedAuth: "Bearer good-key", turns: [] });
+    cleanupRouters.push(router.stop);
+    const env = cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: router.baseUrl });
+
+    const rejected = await runWithStdin(CXN_BIN, ["login", "--stdin"], "bad-key\n", { cwd: workDir, env });
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain("rejected the key (HTTP 401)");
+    expect(existsSync(configPath(homeDir))).toBe(false);
+
+    const accepted = await runWithStdin(CXN_BIN, ["login", "--stdin"], "good-key\n", { cwd: workDir, env });
+    expect(accepted.code).toBe(0);
+    expect(accepted.stderr).toBe("");
+    expect(JSON.parse(readFileSync(configPath(homeDir), "utf8")).api_key).toBe("good-key");
+    expect(router.requests.some((request) => request.path === "/api/v1/models")).toBe(true);
+
+    const help = await runCxn(["login", "--help"], { cwd: workDir, env });
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("Constellation Router API key");
+    expect(help.stdout).not.toMatch(/vercel|codex|grok/i);
+  }, TIMEOUT);
+
+  test("fx acp keeps advertising no auth methods", async () => {
+    const { homeDir, workDir } = emptyHome();
+    const env = cleanEnv({ HOME: homeDir, AI_GATEWAY_API_KEY: "test-gateway-key" });
+    const line = await firstResponseLine(
+      FX_BIN,
+      ["acp"],
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: { auth: { terminal: true }, _meta: { "terminal-auth": true } } },
+      },
+      { cwd: workDir, env },
+    );
+    const response = JSON.parse(line);
+    expect(response.result.agentInfo.name).toBe("fx");
+    expect(response.result.authMethods).toEqual([]);
+  }, TIMEOUT);
+});

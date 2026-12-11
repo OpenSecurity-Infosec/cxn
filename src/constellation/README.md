@@ -24,6 +24,14 @@ src/constellation/
                            `task_class`, `complexity`, `reasoning_need`, context ratio)
                            and `signal_version: 1` JSON envelope serializer
   permission_reviewer.zig  Constellation-exclusive `auto`-mode security reviewer
+  login.zig                `cxn login [--stdin]` / `cxn logout`: checks the key against
+                           `/models`, then saves or removes `api_key` in a 0600
+                           `~/.fx/constellation.json`; `cxn --login` and `cxn acp login`
+                           route here
+  acp_auth.zig             ACP sign-in: keyless `initialize`, the `cxn-login` terminal
+                           auth method for clients that declare terminal auth,
+                           `authenticate`, and the -32000 "Authentication required"
+                           gate on session requests
   bundle.zig               Exclusive Constellation `provider_set.Set` and `gateway_provider`
   error_handlers/          Extensible error-handling and safety refusal recovery subsystem
                            (VTable `ErrorHandler` registry, secondary model roles, hybrid

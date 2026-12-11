@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
+const secret = @import("../../core/auth/secret.zig");
 const runtime = @import("../runtime.zig");
 const policy = @import("policy.zig");
 
@@ -501,30 +502,25 @@ pub fn saveCurrentConfigToHome(alloc: Allocator, home: []const u8) !void {
     var resolved = try resolveWithHome(alloc, home);
     defer resolved.deinit(alloc);
 
-    const fx_dir = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
-    defer alloc.free(fx_dir);
-    const path = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "constellation.json" });
-    defer alloc.free(path);
-
-    const io = io_mod.getIo();
-    try std.Io.Dir.cwd().createDirPath(io, fx_dir);
-
     var existing_api_key: ?[]u8 = null;
-    defer if (existing_api_key) |k| alloc.free(k);
-    if (readFileOptional(alloc, path)) |bytes| {
-        defer alloc.free(bytes);
+    defer if (existing_api_key) |k| secret.zeroAndFree(alloc, k);
+    if (try runtime.readConstellationConfigAlloc(alloc, home)) |bytes| {
+        defer secret.zeroAndFree(alloc, bytes);
         if (std.json.parseFromSlice(std.json.Value, alloc, bytes, .{})) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
-                if (parsed.value.object.get("api_key")) |v| if (v == .string and v.string.len > 0) {
-                    existing_api_key = try alloc.dupe(u8, v.string);
-                };
+                // A key saved under the legacy `apiKey` name moves to `api_key`.
+                inline for (.{ "api_key", "apiKey" }) |field| {
+                    if (existing_api_key == null) if (parsed.value.object.get(field)) |v| if (v == .string and v.string.len > 0) {
+                        existing_api_key = try alloc.dupe(u8, v.string);
+                    };
+                }
             }
         } else |_| {}
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer secret.zeroAndFree(alloc, out.writer.buffer);
     const w = &out.writer;
     try w.writeAll("{\n");
     if (existing_api_key) |k| {
@@ -558,21 +554,8 @@ pub fn saveCurrentConfigToHome(alloc: Allocator, home: []const u8) !void {
         resolved.max_fallback_models,
     });
 
-    var rand_bytes: [4]u8 = undefined;
-    io.random(&rand_bytes);
-    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-    const tmp_path = try alloc.print("{s}.tmp.{d}.{s}", .{ path, io_mod.nanoTimestamp(), rand_hex });
-    defer alloc.free(tmp_path);
-    var cleanup = true;
-    defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-
-    {
-        var file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true });
-        defer file.close(io);
-        try file.writeStreamingAll(io, out.written());
-    }
-    try std.Io.Dir.renameAbsolute(tmp_path, path, io);
-    cleanup = false;
+    // The file holds the API key: written 0600 through an atomic rename (R3.4).
+    try runtime.writeConstellationConfig(alloc, home, out.written());
 }
 
 /// Returns the active effective refusal policy for ACP/UI selectors (`.off`
@@ -653,4 +636,39 @@ test "constellation config parses secondary models, error handling, and preserve
     const raw = readFileOptional(alloc, cfg_path).?;
     defer alloc.free(raw);
     try std.testing.expect(std.mem.find(u8, raw, "cxn-secret") != null);
+}
+
+test "constellation config save keeps the key file private and migrates a legacy apiKey" {
+    const alloc = std.testing.allocator;
+    defer clearRuntimeOverrides();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, ".fx");
+    {
+        var f = try tmp.dir.createFile(io, ".fx/constellation.json", .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{"apiKey":"legacy-secret","error_handling":{"handle_refusals":true}}
+        );
+    }
+
+    try saveCurrentConfigToHome(alloc, home);
+
+    var file = try tmp.dir.openFile(io, ".fx/constellation.json", .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    const raw = try io_mod.readFileToEnd(alloc, &file, max_config_bytes);
+    defer alloc.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("legacy-secret", parsed.value.object.get("api_key").?.string);
+    try std.testing.expect(parsed.value.object.get("apiKey") == null);
 }

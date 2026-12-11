@@ -17,6 +17,8 @@ pub const integration = @import("integration.zig");
 pub const tui = @import("tui.zig");
 pub const console_runtime = @import("console_runtime.zig");
 pub const theme = @import("theme.zig");
+pub const login = @import("login.zig");
+pub const acp_auth = @import("acp_auth.zig");
 
 pub const product_name = "constellation";
 pub const mvp_scope = "Constellation-exclusive agent harness underneath T3 Code backed by Constellation Router";
@@ -38,6 +40,8 @@ test {
     _ = integration;
     _ = tui;
     _ = theme;
+    _ = login;
+    _ = acp_auth;
     _ = @import("tui_render_tests.zig");
 }
 

@@ -3987,6 +3987,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     var cli_args = if (raw_args.len <= 1) &.{} else try cliArgsFromRaw(raw_args, &cli_arg_buf);
     var profile_arg_buf: [64][:0]const u8 = undefined;
     var refusal_arg_buf: [64][:0]const u8 = undefined;
+    var login_arg_buf: [64][:0]const u8 = undefined;
     if (cxn_mode and cli_args.len > 0) {
         cli_args = parseAndStripCxnProfileArgs(cli_args, &profile_arg_buf) catch |err| {
             const msg = switch (err) {
@@ -4005,6 +4006,9 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
             try writeStderrFast(constellation.error_handlers.cli_args.formatErrorMessage(err));
             exitFast(2);
         };
+        // Downstream hook (cxn): `cxn --login` and `cxn acp login`, the ACP
+        // terminal sign-in commands, run `cxn login`.
+        cli_args = constellation.login.routeLoginArgs(cli_args, &login_arg_buf);
     }
     if (cli_args.len > 0 and std.mem.eql(u8, cli_args[0], "cxn-status")) {
         try runCxnStatusFast(raw_env, cli_args);
