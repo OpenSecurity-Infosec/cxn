@@ -153,6 +153,75 @@ function toolCallTurnSse(
   ]);
 }
 
+function reasoningToolCallTurnSse(
+  responseId: string,
+  reasoningId: string,
+  encryptedContent: string,
+  callId: string,
+  name: string,
+  args: Record<string, unknown>,
+): string {
+  const argumentsJson = JSON.stringify(args);
+  return responsesSse([
+    { type: "response.created", response: { id: responseId, status: "in_progress" } },
+    {
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: reasoningId, type: "reasoning", summary: [] },
+    },
+    {
+      type: "response.output_item.done",
+      output_index: 0,
+      item: {
+        id: reasoningId,
+        type: "reasoning",
+        summary: [],
+        content: [],
+        encrypted_content: encryptedContent,
+      },
+    },
+    {
+      type: "response.output_item.added",
+      output_index: 1,
+      item: {
+        id: `fc_${callId}`,
+        type: "function_call",
+        call_id: callId,
+        name,
+        arguments: "",
+      },
+    },
+    {
+      type: "response.function_call_arguments.delta",
+      output_index: 1,
+      call_id: callId,
+      delta: argumentsJson,
+    },
+    {
+      type: "response.output_item.done",
+      output_index: 1,
+      item: {
+        id: `fc_${callId}`,
+        type: "function_call",
+        call_id: callId,
+        name,
+        arguments: argumentsJson,
+      },
+    },
+    {
+      type: "response.completed",
+      response: {
+        id: responseId,
+        status: "completed",
+        usage: {
+          input_tokens: 90,
+          output_tokens: 24,
+        },
+      },
+    },
+  ]);
+}
+
 function startStubConstellationRouter(options: {
   models?: Array<Record<string, unknown>> | (() => Array<Record<string, unknown>>);
   modelsHeaders?: Record<string, string>;
@@ -743,6 +812,99 @@ describe("cxn Constellation-exclusive harness", () => {
     const exitCode = await client.close();
     expect(exitCode).toBe(0);
     expect(client.stderr).toBe("");
+  }, TIMEOUT);
+
+  test("cxn acp resume replays reasoning-only tool-call turns instead of failing the prompt", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    writeFileSync(join(workDir, "resume.txt"), "resume-secret-7\n");
+
+    const router = startStubConstellationRouter({
+      expectedAuth: "Bearer acp-resume-key",
+      turns: [
+        {
+          sse: reasoningToolCallTurnSse(
+            "resp_resume_1",
+            "rs_resume_1",
+            "cipher-resume-1",
+            "call_resume_read",
+            "read_file",
+            { path: "resume.txt" },
+          ),
+        },
+        { sse: textTurnSse("resp_resume_2", "Read done.") },
+        { sse: textTurnSse("resp_resume_3", "Resumed okay.") },
+      ],
+    });
+    cleanupRouters.push(router.stop);
+
+    const env = cleanEnv({
+      HOME: homeDir,
+      CXN_ROUTER_URL: router.baseUrl,
+      CXN_API_KEY: "acp-resume-key",
+    });
+
+    const first = new AcpClient(workDir, env);
+    cleanupClients.push(first);
+    expect((await first.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).error).toBeUndefined();
+    const newResp = await first.request("session/new", { cwd: workDir, mcpServers: [] });
+    expect(newResp.error).toBeUndefined();
+    const sessionId = newResp.result.sessionId as string;
+
+    const setModel = await first.request("session/set_config_option", {
+      sessionId,
+      configId: "model",
+      value: "openai/gpt-5.4",
+    });
+    expect(setModel.error).toBeUndefined();
+
+    const firstPrompt = await first.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Read resume.txt." }],
+    });
+    expect(firstPrompt.error).toBeUndefined();
+    expect(firstPrompt.result.stopReason).toBe("end_turn");
+    expect(await first.close()).toBe(0);
+
+    const second = new AcpClient(workDir, env);
+    cleanupClients.push(second);
+    expect((await second.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).error).toBeUndefined();
+    const loadResp = await second.request("session/load", {
+      sessionId,
+      cwd: workDir,
+      mcpServers: [],
+    });
+    expect(loadResp.error).toBeUndefined();
+
+    const resetModel = await second.request("session/set_config_option", {
+      sessionId,
+      configId: "model",
+      value: "openai/gpt-5.4",
+    });
+    expect(resetModel.error).toBeUndefined();
+
+    const resumedPrompt = await second.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Continue please." }],
+    });
+    expect(resumedPrompt.error).toBeUndefined();
+    expect(resumedPrompt.result.stopReason).toBe("end_turn");
+    expect(await second.close()).toBe(0);
+
+    const responseRequests = router.requests.filter((r) => r.path === "/api/v1/responses");
+    expect(responseRequests).toHaveLength(3);
+    const resumedInput = responseRequests[2].body!.input as Array<Record<string, unknown>>;
+    const reasoningIndex = resumedInput.findIndex(
+      (item) =>
+        item.type === "reasoning" &&
+        item.id === "rs_resume_1" &&
+        item.encrypted_content === "cipher-resume-1",
+    );
+    const functionCallIndex = resumedInput.findIndex(
+      (item) => item.type === "function_call" && item.name === "read_file",
+    );
+    expect(reasoningIndex).toBeGreaterThanOrEqual(0);
+    expect(functionCallIndex).toBeGreaterThan(reasoningIndex);
+    assertPublicRouterAllowlist(responseRequests[2].body!);
   }, TIMEOUT);
 
   test("cxn auto-mode permission reviewer routes exclusively to Constellation Router and supports host-managed auth", async () => {
