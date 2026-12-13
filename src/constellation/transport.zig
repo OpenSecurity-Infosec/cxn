@@ -95,7 +95,80 @@ const StreamLimits = struct {
 pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
     .build_request_fn = buildRequestForProvider,
+    .project_replay_fn = selectReplayParts,
 };
+
+/// Selects stored Responses replay parts for one split history unit.
+/// Constellation stores reasoning and message items verbatim (tool calls
+/// live on the chat message, not in the parts), so selection keeps each
+/// kind in stored order and the request writer emits the reasoning items
+/// ahead of the function calls they belong to. State that cannot be
+/// projected is omitted like a source mismatch instead of failing the turn.
+pub fn selectReplayParts(
+    alloc: Allocator,
+    replay: ?types.ProviderReplay,
+    _: []const types.ToolCall,
+    include_text: bool,
+    include_reasoning: bool,
+) !?types.ProviderReplay {
+    const source = replay orelse return null;
+    if (source.source.provider != .gateway) {
+        debug_trace.logf("constellation", "provider_replay_omitted reason=source_mismatch", .{});
+        return null;
+    }
+    if (source.parts_json.len > types.ProviderReplay.max_bytes) {
+        debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+        return null;
+    }
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, source.parts_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+            return null;
+        },
+    };
+    defer parsed.deinit();
+    if (parsed.value != .array) {
+        debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+        return null;
+    }
+    var selected: std.ArrayList(std.json.Value) = .empty;
+    defer selected.deinit(alloc);
+    var filtered = false;
+    for (parsed.value.array.items) |part| {
+        if (part != .object) {
+            debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+            return null;
+        }
+        const kind = part.object.get("type") orelse {
+            debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+            return null;
+        };
+        if (kind != .string) {
+            debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+            return null;
+        }
+        const keep = if (std.mem.eql(u8, kind.string, "reasoning"))
+            include_reasoning
+        else if (std.mem.eql(u8, kind.string, "message"))
+            include_text
+        else {
+            debug_trace.logf("constellation", "provider_replay_omitted reason=unprojectable", .{});
+            return null;
+        };
+        if (keep) {
+            try selected.append(alloc, part);
+        } else {
+            filtered = true;
+        }
+    }
+    if (selected.items.len == 0) return null;
+    if (!filtered) return source;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    std.json.Stringify.value(selected.items, .{}, &out.writer) catch return error.OutOfMemory;
+    return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
+}
 
 fn validateModel(model: []const u8) !void {
     if (model.len == 0 or model.len > 1024) return error.InvalidConstellationModel;
@@ -996,4 +1069,85 @@ test "Constellation Responses request emits tool_choice and parallel_tool_calls 
     try std.testing.expect(obj.get("text") == null);
     try std.testing.expect(obj.get("service_tier") == null);
     try std.testing.expect(obj.get("include") == null);
+}
+
+test "Constellation replay projection keeps reasoning ahead of tool calls" {
+    const alloc = std.testing.allocator;
+    const reasoning_only: types.ProviderReplay = .{
+        .source = .{ .provider = .gateway, .model = "gpt-6.3-astra" },
+        .parts_json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[],\"encrypted_content\":\"cipher\"}]",
+    };
+    const calls = [_]types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"x\"}" }};
+
+    // The empty-assistant history projection: reasoning kept, borrowed.
+    const kept = (try selectReplayParts(alloc, reasoning_only, &calls, false, true)).?;
+    try std.testing.expectEqual(reasoning_only.parts_json.ptr, kept.parts_json.ptr);
+
+    // The carried provider projects instead of failing the turn.
+    const via_provider = (try agent_stream_provider.projectReplay(alloc, reasoning_only, &calls, false, true)).?;
+    try std.testing.expectEqual(reasoning_only.parts_json.ptr, via_provider.parts_json.ptr);
+
+    const mixed: types.ProviderReplay = .{
+        .source = .{ .provider = .gateway, .model = "gpt-6.3-astra" },
+        .parts_json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"cipher\"},{\"type\":\"message\",\"phase\":\"final_answer\"}]",
+    };
+    const reasoning = (try selectReplayParts(alloc, mixed, &.{}, false, true)).?;
+    defer alloc.free(@constCast(reasoning.parts_json));
+    try std.testing.expectEqualStrings("[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"cipher\"}]", reasoning.parts_json);
+    const text = (try selectReplayParts(alloc, mixed, &.{}, true, false)).?;
+    defer alloc.free(@constCast(text.parts_json));
+    try std.testing.expectEqualStrings("[{\"type\":\"message\",\"phase\":\"final_answer\"}]", text.parts_json);
+    const both = (try selectReplayParts(alloc, mixed, &.{}, true, true)).?;
+    try std.testing.expectEqual(mixed.parts_json.ptr, both.parts_json.ptr);
+    try std.testing.expectEqual(@as(?types.ProviderReplay, null), try selectReplayParts(alloc, mixed, &.{}, false, false));
+    try std.testing.expectEqual(@as(?types.ProviderReplay, null), try selectReplayParts(alloc, null, &calls, false, true));
+
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "Read x" },
+        .{ .role = .assistant, .tool_calls = &calls, .provider_replay = reasoning_only },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "result" },
+    };
+    const body = try buildRequest(alloc, .{ .model = "gpt-6.3-astra", .messages = &messages, .tool_choice = .auto, .provider_options = .{} });
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqualStrings("reasoning", input[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("cipher", input[1].object.get("encrypted_content").?.string);
+    try std.testing.expectEqualStrings("function_call", input[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("function_call_output", input[3].object.get("type").?.string);
+}
+
+test "Constellation replay projection omits unprojectable state instead of failing" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "not json",
+        "{}",
+        "[{\"type\":\"future_part\"}]",
+        "[{\"id\":\"rs_1\"}]",
+        "[{\"type\":7}]",
+        "[7]",
+        "[]",
+    };
+    for (cases) |parts_json| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "m" }, .parts_json = parts_json };
+        try std.testing.expectEqual(@as(?types.ProviderReplay, null), try selectReplayParts(alloc, replay, &.{}, true, true));
+    }
+    const foreign: types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "m" }, .parts_json = "[{\"type\":\"reasoning\",\"encrypted_content\":\"c\"}]" };
+    try std.testing.expectEqual(@as(?types.ProviderReplay, null), try selectReplayParts(alloc, foreign, &.{}, false, true));
+}
+
+test "Constellation replay projection cleans up allocation failures" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const Probe = struct {
+        fn run(alloc: Allocator) !void {
+            const mixed: types.ProviderReplay = .{
+                .source = .{ .provider = .gateway, .model = "m" },
+                .parts_json = "[{\"type\":\"reasoning\",\"encrypted_content\":\"cipher\"},{\"type\":\"message\",\"phase\":\"final_answer\"}]",
+            };
+            const selected = (try selectReplayParts(alloc, mixed, &.{}, false, true)).?;
+            defer alloc.free(@constCast(selected.parts_json));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }

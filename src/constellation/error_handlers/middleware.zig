@@ -40,6 +40,7 @@ pub const default_registry = registry_mod.Registry{
 pub const wrapped_agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamWithErrorHandlers,
     .build_request_fn = buildRequestPassthrough,
+    .project_replay_fn = transport.selectReplayParts,
 };
 
 fn buildRequestPassthrough(

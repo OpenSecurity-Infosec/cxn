@@ -115,3 +115,17 @@ test "Constellation exclusive provider set routes every slot to Constellation" {
     try std.testing.expect(!provider_set_exclusive.gateway.capabilities.fx_search);
     try std.testing.expect(!provider_set_exclusive.gateway.capabilities.vision_fallback);
 }
+
+test "Constellation exclusive agent stream projects reasoning-only replay" {
+    const alloc = std.testing.allocator;
+    const replay: types.ProviderReplay = .{
+        .source = .{ .provider = .gateway, .model = "gpt-6.3-astra" },
+        .parts_json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[],\"encrypted_content\":\"cipher\"}]",
+    };
+    const calls = [_]types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{}" }};
+    for ([_]provider_set.Bundle{ provider_set_exclusive.gateway, provider_set_exclusive.codex, provider_set_exclusive.grok }) |slot| {
+        const provider = slot.agent_stream_or_unavailable();
+        const selected = (try provider.projectReplay(alloc, replay, &calls, false, true)).?;
+        try std.testing.expectEqual(replay.parts_json.ptr, selected.parts_json.ptr);
+    }
+}

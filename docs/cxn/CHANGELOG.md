@@ -2,6 +2,14 @@
 
 Each `## <version>` section becomes the GitHub release notes for tag `v<version>`. `scripts/cxn-release.sh` copies the section from its heading up to the next `## ` heading, so keep each release under a single heading. The root `CHANGELOG.md` belongs to upstream `fx`.
 
+## 0.2.2
+
+**Resumed ACP sessions keep working after tool-calling turns.**
+
+### Bug Fixes
+
+- A resumed session whose history holds a reasoning-only assistant reply ahead of tool calls no longer fails its next prompt with `ProviderReplayProjectionUnavailable`. The reasoning items are replayed ahead of their function calls, and replay state that cannot be projected is omitted instead of failing the turn.
+
 ## 0.2.1
 
 **`cxn upgrade` installs cxn releases from GitHub, and you can sign in to Constellation Router from the terminal or from an ACP client.**
