@@ -1,6 +1,17 @@
-# Raw tunnel mode — design (Phase 1)
+# Raw tunnel mode — design (Phase 1, v2)
 
 Status: investigation and design only. No code in this document is shipped.
+v2 revises v1 to match operator decisions D3–D6 in the router's
+`docs/cxn-router/CREDENTIAL-BROKER-PLAN.md` (branch
+`feat/credential-broker`). The headline change is D4: the vendor
+runtime runs its own tools on the infer host as an unmodified full
+agent, and `cxn` executes no tools in tunnel mode. Client-side tool
+hosting and parking (v1 section 5's recommendation) is out, including
+as a negotiated option. D6 adds that vendor-program runtimes run only
+on self-hosted, workspace-owned appliances, so co-location is a
+deployment requirement enforced before the first turn. D5 sequences
+runtimes with Claude Code first. D3 puts vendor login on the appliance;
+`cxn` only surfaces login status and errors.
 This document was written against `cxn v0.2.2` on this branch and a
 read-only inspection of the router at
 `/home/agi/Projects/constellation-workspace/constellation-router`.
@@ -272,15 +283,14 @@ tunnel mode (open question 1).
 | Muse | Yes (`muse exec`) | Disabled by flags | Nobody | None; no session log |
 | Antigravity | No (wire reimplementation) | Translated declarations | Harness locally | Sent history each turn |
 
-Two facts follow. First, the only runtime that executes tools at all
-in a useful sense today is Claude, and it does so by parking calls
-back to the harness — the harness-executes pattern already exists and
-is proven against a real vendor binary. Second, Codex and Muse today
-are text-only turns: joining them in tunnel mode with local tool
-execution requires router work to let their runtimes delegate tool
-calls (Codex app-server dynamic tools or equivalent; Muse's supported
-delegation surface), not just `cxn` work. Section 5 decides how to
-sequence that.
+Two facts follow for the tunnel design. First, none of the four
+runtimes today runs as an unmodified full agent with its own tools on
+behalf of a harness client: Claude parks harness tools, Codex and
+Muse disable tools, and Antigravity is a wire reimplementation.
+Second, enabling any of them as a full agent is router-side work on
+the pinned vendor binary. D4/D5 settle the direction — Claude first
+as a full agent, then Codex, then Muse, then `agy` — and section 5
+records what `cxn` sends and relays given that direction.
 
 ## 4. The proposed mode
 
@@ -305,8 +315,17 @@ following the `fx-cli-shape` skill):
   turns of the same session (section 7).
 
 Values are router runtime ids: `off` (default, today's harness
-behavior), `claude-code`, `codex`, `muse-code`, `antigravity`, and
-`auto` (router picks the runtime that serves the selected model).
+behavior), `claude-code`, `codex`, and `muse-code`. There is no
+`auto`/`antigravity` value in v1: workflow aliases and `auto` are
+rejected in tunnel mode (settled, former open question 9), and
+Antigravity is omitted until the router runs the real `agy` binary
+(settled, former open question 1; decision D5). Runtime rollout
+order is Claude Code first (its real binary is already in the router
+image), then Codex via `codex app-server`, then Muse, then `agy`
+(D5). `cxn` offers only runtimes the connected router advertises for
+tunnel mode in its `/models` capabilities (section 8.1); a runtime
+the router has disabled (D5) is not offered, and selecting it by
+flag or env fails with `runtime_disabled` before any turn is sent.
 Precedence follows the established chain: flag > env > setting >
 built-in default `off`. A tunnel/model combination the router does
 not offer fails with a clear error naming both values; it never
@@ -320,6 +339,50 @@ first turn.
 Invoking the binary as `cxn` remains the gate for any Constellation
 behavior, tunnel included. Bare `fx` never tunnels.
 
+### 4.1a Co-location gate (D6)
+
+D4 means the runtime's tools act on the infer host, so tunnel mode
+is only correct when the workspace lives on, or syncs to, that host.
+D6 makes this a deployment requirement: vendor-program runtimes run
+only on self-hosted, workspace-owned appliances, never on the shared
+`infer.cxn.sh` host. `cxn` enforces co-location itself, before the
+first turn, by two independent checks that must both pass:
+
+1. **Router capability (router-enforced).** The router advertises
+   `raw-tunnel-v1` in `x-constellation-capabilities` on `/models`
+   only when it runs self-hosted with vendor runtimes enabled. A
+   shared/public host never advertises it. If the capability is
+   absent, `cxn` refuses tunnel mode with:
+   "Tunnel mode needs a self-hosted Constellation appliance with
+   vendor runtimes. This router does not advertise raw-tunnel-v1."
+2. **Client locality (cxn-enforced).** `cxn` additionally requires
+   the active base URL (`resolveBaseUrl()`) to be local to this
+   machine, because a self-hosted appliance on another host does
+   not satisfy D4 unless its workspace is the session workspace.
+   Local means one of:
+   - the URL host is loopback (`127.0.0.1`, `::1`, `localhost`); or
+   - the user has declared this exact host as their appliance via
+     `CXN_TUNNEL_APPLIANCE=<host[:port]>` (env) or the `tunnel_appliance`
+     setting, and the base URL host equals it exactly. This covers
+     a home-lab appliance serving a synced workspace; the
+     declaration is a trust statement by the user, recorded in the
+     session record, never inferred from the URL alone.
+   The shared hosts `infer.cxn.sh` and `router.cxn.sh` never pass
+   check 2, even if a stray capability were advertised. Failure
+   message: "Refusing tunnel mode: '<host>' is not a local
+   appliance. Point CXN_ROUTER_URL at a self-hosted appliance on
+   this machine or declare it with CXN_TUNNEL_APPLIANCE."
+
+Defense in depth: the router independently refuses tunnel requests
+on a shared host or without vendor runtimes enabled with error code
+`not_colocated` (section 8.6), so a buggy or hostile client cannot
+talk a shared host into running vendor programs. Login is out of
+band under D3: vendor login runs through the vendor's own program
+on the appliance, driven by the router and web app. `cxn` surfaces
+only the login status the router reports in catalog/notice events
+(`login_required` errors, section 8.6) and never runs, prompts for,
+or relays vendor credentials itself.
+
 ### 4.2 What goes on the wire per turn
 
 Tunnel mode reuses `POST /responses` and the existing Responses SSE
@@ -331,19 +394,18 @@ differences, serialized by a new downstream transport
   tunnel serializer never writes the field, and never writes
   "You are a helpful assistant.".
 - `input`: exactly the user's turn, unaltered — the raw text and
-  attachments as submitted — plus, when resuming a parked tool
-  checkpoint (section 5), the `function_call_output` items answering
-  it. No projected history, no context notes, no steering frames.
+  attachments as submitted. No projected history, no context notes,
+  no steering frames, no tool results (D4: tools are the runtime's).
   On a runtime switch, the bounded handoff payload of section 7 is
   added as a separate, clearly delimited item (never merged into the
-  user's text).
-- `tools` / `tool_choice`: absent in `tool_execution: "none"` and
-  `"runtime"` modes. In `"client"` mode (section 5) the tunnel sends
-  an empty tool list plus the tunnel envelope declaring hosted-tool
-  capability; the native runtime's own tool definitions are learned
-  from the router's `tool_catalog` event (section 8), not from `cxn`.
-  `cxn` never sends fx tool schemas in tunnel mode under any
-  configuration.
+  user's text). When answering a permission/question checkpoint,
+  `input` is empty and the answer rides in the envelope instead
+  (section 8.4).
+- `tools` / `tool_choice`: absent, always. Under D4 the runtime
+  brings its own tools; `cxn` sends no schemas in tunnel mode under
+  any configuration. Muse is text-only until the router advertises
+  otherwise (section 5.1), which under D4 means the router runs it
+  with its own tools enabled — the change is router-side.
 - `model`: the selected model, normalized as today
   (`gateway:`/`constellation:`/`cxn:` prefixes stripped,
   [src/constellation/runtime.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/runtime.zig:354)).
@@ -356,11 +418,12 @@ differences, serialized by a new downstream transport
   fixed-effort policy is not applied.
 - Tunnel envelope (new `constellation` body object fields, section 8):
   `mode: "raw_tunnel"`, `runtime`, `tunnel_session_id`,
-  `client_turn_id`, `tool_execution`, and on switch
-  `handoff: "resume"|"transcript"|"fresh"`.
+  `client_turn_id`, and on switch
+  `handoff: "resume"|"transcript"|"fresh"`. When the previous stream
+  ended at a permission/question checkpoint, the envelope instead
+  carries `checkpoint_answer` (section 8.4) and `input` is empty.
 - Headers: the existing client/conversation headers, plus
-  `x-constellation-tunnel: <runtime>` and
-  `x-constellation-tool-execution: <mode>`. No signaling headers, no
+  `x-constellation-tunnel: <runtime>`. No signaling headers, no
   body signaling envelope from the analyzer.
 
 ### 4.3 What is suppressed
@@ -371,21 +434,18 @@ a tunneled turn — not that its output is built and then dropped:
 - fx system prompt, custom tool guidance, model prompt overlay,
   host instructions, static project context (`AGENTS.md` session
   rules), skill catalog and explicit skill text, toolbox menu.
-- `<fx-turn-context>` and `<fx-context-update>` entirely. The native
-  runtime builds its own environment context from its own cwd config;
-  in client tool-execution mode the router's Claude-style environment
-  note (cwd/workspace/OS only) is the one permitted exception,
-  because the runtime must know which user's paths the hosted tools
-  act on (section 5.3).
+- `<fx-turn-context>` and `<fx-context-update>` entirely, with no
+  environment-note exception: under D4 the runtime runs in the
+  appliance workspace and builds its own environment context from
+  its own cwd config there. `cxn` sends no cwd/workspace/OS labels
+  in tunnel mode.
 - Scoped-rules context notes and all carried-tag escaping.
 - fx tool specs, MCP tool hosting, dynamic tools, subagents,
   `ask_user_question`, web search/fetch as `cxn` tools.
-- The agent loop beyond one HTTP round-trip per checkpoint: no
-  compaction, no recovery retries that alter the turn, no
-  error-handler model subturns, no workspace capture for diffing.
-  (Capture may still run to render file changes the native runtime's
-  tools made locally; that is display, not prompt input — open
-  question 6.)
+- The agent loop beyond one HTTP round-trip per turn or checkpoint
+  answer: no compaction, no recovery retries that alter the turn, no
+  error-handler model subturns, and no workspace capture (settled:
+  the runtime's tool events are the display record, section 11).
 - The `auto`-mode permission reviewer model call as a silent
   pre-check. Permissions in tunnel mode are specified in section 6.
 - Profile signaling (headers and body envelope) and profile effort
@@ -399,624 +459,645 @@ tool-call, and usage chunks mapped from tunnel events), session
 persistence of the tunnel transcript and binding map (section 7),
 cancellation (cancel flag closes the HTTP request; the router maps
 client disconnect to runtime cancel, R2.4), auth and catalog as
-today, route telemetry display, and — in client tool-execution mode
-only — local tool execution behind `cxn`'s permission engine
-(section 5).
+today, route telemetry display, and relay of the runtime's tool
+activity, permission prompts, and questions with the user's answers
+sent back (sections 5 and 6). `cxn` executes no tools in tunnel mode
+(D4), including shell commands the runtime requests.
 
-## 5. Tool execution: the decision
+## 5. Tool execution: runtime-side only (D4)
 
-### 5.1 The three options
+Decision D4 reverses v1 section 5. The vendor runtime runs its own
+tools on the infer host as an unmodified full agent. `cxn` executes
+NO tools in tunnel mode. Client-side tool hosting and parking is
+out, including as a negotiated option. The router's current Claude
+pattern (built-in tools off, harness tools parked over MCP,
+section 3.1) is what the router moves away from for this mode; it
+remains the pattern for non-tunnel harness traffic until the router
+retires or retains it separately.
 
-**Option A — the native runtime executes tools on the infer host.**
-The router enables the runtime's own built-in tools in its seat
-workspace. `cxn` sends no schemas and executes nothing.
+Consequences, stated once:
 
-Tradeoffs: simplest wire (one request, one stream, no checkpoints),
-and the runtime runs exactly as its vendor intends — the strongest
-"unmodified runtime" story. But infer is a remote service
-(`https://infer.cxn.sh` by default). The runtime's workspace on the
-infer host is a router temp directory, not the user's checkout. File
-reads return the wrong files (or nothing), shell commands run in the
-wrong directory, and created files never reach the user's disk. The
-user sees a faithful transcript of work done in a workspace they
-cannot use. Option A is only correct when the infer host *is* the
-workspace host — for example a self-hosted router on the same machine
-as the checkout (`CXN_ROUTER_URL` loopback override), or an
-`apps01`-style deployment where the workspace, `cxn`, and the router
-all live on one machine. A path string asserted by `cxn` cannot prove
-that; only the router can assert co-location, and only for its own
-host.
+- The runtime decides, executes, and observes its own tool results
+  inside its own loop. There is no checkpoint per tool batch and no
+  tool result ever travels from `cxn` to the router on the tool path.
+- `cxn` receives tool *activity* (start, output, end) as display
+  events and renders it in the existing transcript and ACP
+  tool-call updates (section 8.3). Displayed output is terminal-safe
+  text (R4.6), never re-executed, never fed back as prompt content.
+- Because tools act on the infer host, D6 co-location (section
+  4.1a) is a correctness requirement, not a deployment nicety: the
+  workspace lives on, or syncs to, the appliance host. A tunnel
+  session against a non-local router is refused before the first
+  turn.
+- The compliance story strengthens under D4. The binary, its system
+  prompt, its tools, and its permission policy are entirely
+  vendor-owned; `cxn` is a UI in front of a supported interface.
+  Nothing in tunnel mode constructs a vendor wire request, holds a
+  vendor credential, or presents a vendor client identity.
 
-**Option B — `cxn` executes tools locally; the runtime parks calls.**
-The runtime delegates every tool call to the host over its supported
-delegation surface (Claude Code MCP today; Codex app-server dynamic
-tools or equivalent; Muse's tool-hosting surface when it exists).
-The router parks the session at each tool batch, returns the calls to
-`cxn`, `cxn` asks permission (section 6), executes locally in the
-user's real workspace through its existing tool implementations,
-and returns results on the next round-trip. This generalizes the
-Claude pattern that already ships (section 3.1) to every runtime.
+### 5.1 What changes router-side (not `cxn` work)
 
-Tradeoffs: tools act on the user's real files, permission UX stays
-where the user already is, and `cxn` acts as a tool host — a role
-every one of these runtimes exposes as a supported interface (MCP,
-app-server). The runtime still owns the agent loop, the system
-prompt, and every decision; `cxn` only provides hands, the same
-relationship as any MCP server host. Costs: the router must hold
-live parked sessions (it already does for Claude); Codex and Muse
-need new delegation wiring in the router (today they reject or
-disable tools, section 3); tool names and schemas differ per runtime,
-so `cxn` needs a per-runtime binding from native tool definitions to
-local implementations, with unknown tools answered as errors rather
-than executed; and each checkpoint is an extra HTTP round-trip,
-bounded by the existing park timeout discipline (R2.3, R3.7).
+- Claude Code: run as a full agent with its own built-in tools
+  enabled in the appliance workspace (today: `--tools ""`,
+  `--permission-mode dontAsk`, MCP-parked harness tools). Its
+  permission prompts and questions must be surfaced to the router
+  as checkpoint events (section 8.4) instead of auto-answered.
+- Codex: sessionful `codex app-server` threads per binding with the
+  runtime's own tools in the appliance workspace (today: ephemeral,
+  tools stripped, server requests refused, section 3.2). Rollout
+  after Claude (D5).
+- Muse: run with its own tools enabled (today: shell/write/web
+  disabled, preset `empty`, `--no-session-log`, section 3.3). Treat
+  Muse as text-only in `cxn`'s picker until the router advertises
+  tunnel tool support for it; the enabling change is router-side.
+- `agy`: omitted until the router adds the real binary (D5).
 
-**Option C — negotiated per session.** The tunnel envelope declares
-`tool_execution: "client" | "runtime" | "none"`, negotiated against
-the router's advertised capabilities (section 8). Default is
-`"client"`. `"runtime"` is offered only when the router asserts the
-session workspace is on its own host. `"none"` (text-only turn) is
-always available and is the only mode Codex/Muse support until their
-delegation wiring lands.
+### 5.2 Checkpoints are for humans, not tools
 
-### 5.2 Recommendation
+The only mid-turn stops are the runtime's own permission prompts
+and user questions. At a checkpoint the router ends the SSE stream
+with a `constellation.checkpoint` event naming the outstanding
+prompt; `cxn` shows it through the existing TUI/ACP surfaces; the
+user's answer returns on the next request as `checkpoint_answer`
+(section 8.4); the router delivers it to the live native session
+and streams the continuation. Tool calls themselves never
+checkpoint.
 
-**Adopt Option C with `"client"` as the default** and ship in this
-sequence:
+## 6. Permissions and questions: relay only
 
-1. `"none"` for all runtimes — works against today's router for
-   Codex and Muse with only the tunnel serializer, and proves the
-   suppression guarantees (section 4.3) end to end.
-2. `"client"` for Claude Code — the park/resume machinery exists;
-   the router change is to accept the tunnel envelope and map
-   parked calls to tunnel events instead of chat `tool_calls`.
-3. `"client"` for Codex, then Muse and `agy`, as each runtime's
-   delegation surface is wired in the router.
-4. `"runtime"` only behind an explicit router co-location assertion,
-   never by client claim alone.
+There is exactly one permission domain in tunnel mode: the native
+runtime's own policy, executing on the appliance. `cxn`'s permission
+engine (R4.1) governs actions `cxn` itself takes; in tunnel mode
+`cxn` takes no tool actions, so the engine is not consulted for
+runtime tools and no `cxn` approval is fabricated, cached, or sent
+as a blanket pre-approval. (Former open question 5, settled here:)
 
-Rationale: the user's workspace is the source of truth (the fx
-system prompt says so today, and it remains true when the prompt is
-gone). A tunnel whose tools edit a remote temp directory is a demo,
-not a harness replacement. Option B also keeps R4.1 intact without
-exceptions: locally executed tools go through
-`src/core/permissions/permissions.zig` exactly as harness tools do
-today, because they are `cxn` process actions. No permission bypass
-is introduced in either direction: native-runtime actions on the
-infer host (option A/`"runtime"`) are the runtime's own policy
-domain and are surfaced as notices, not silently re-approved by
-`cxn` (section 6).
+- **Permission prompt.** Runtime asks → router emits
+  `constellation.permission_request` followed by
+  `constellation.checkpoint` → `cxn` renders the existing approval
+  surface (TUI approval prompt; ACP `session/request_permission`
+  over the existing path in
+  `src/acp/jsonrpc.zig`) labelled as a runtime permission request
+  for the named runtime, showing tool name, arguments summary, and
+  targets exactly as the router supplies them → user allow/deny →
+  next request carries `checkpoint_answer`
+  `{checkpoint_id, kind: "permission", decision: "allow"|"deny"}` →
+  router forwards the decision to the live runtime session. A deny
+  is delivered to the runtime as its own refusal outcome; the
+  runtime decides what to do next. `cxn` never converts a deny into
+  a locally executed alternative.
+- **Auto mode.** The session permission mode still exists in tunnel
+  mode, but in `auto` a runtime permission prompt is still shown to
+  the user in v1. Rationale: the `auto` reviewer is a `cxn` model
+  judging `cxn` actions; silently answering a vendor runtime's
+  prompts with a second model call would put `cxn` policy inside
+  the vendor loop and blur the D4 line. Revisit only with an
+  explicit operator decision. `full-access` likewise does not
+  auto-answer runtime prompts in v1; the checkpoint is always
+  shown. This is deliberately more conservative than harness mode.
+- **User question.** Same checkpoint mechanics with
+  `kind: "question"`: router emits
+  `constellation.user_question` + checkpoint; `cxn` renders it
+  through the existing question surface (TUI question prompt; ACP
+  client question flow where the client supports it, otherwise the
+  TUI prompt); the answer returns as
+  `{checkpoint_id, kind: "question", answer: <string>}` or
+  `{..., options: [<id>...]}` for choice questions. Free text is
+  forwarded verbatim; `cxn` adds no framing.
+- **Timeouts and cancel.** A checkpoint the user never answers ends
+  when the router expires the native session prompt (router-side
+  timeout, surfaced as a `notice`); `cxn` shows the expiry and the
+  turn state, never retries the prompt silently (R3.3). User cancel
+  closes the HTTP request; the router cancels the native turn
+  (R2.4). Any action the runtime already took on the appliance
+  before cancel stands; the transcript must say so via the final
+  `notice`/tool events rather than implying nothing happened.
 
-Compliance note: hosting tools for an unmodified runtime through its
-supported delegation interface is the MCP-host relationship, not
-token repurposing. The runtime binary, its system prompt, and its
-loop stay vendor-owned; `cxn` never sees vendor credentials (they
-never leave the router, as today) and never constructs a vendor wire
-request. This is the condition to re-verify per runtime before
-enabling `"client"` (open question 2).
+Login errors follow the same relay rule (D3): a `login_required`
+error from the router (section 8.6) renders the router's message
+and the appliance login path (web app), and `cxn` offers no login
+prompt of its own in tunnel mode.
 
-### 5.3 The different-machine case, explicitly
+## 7. Session identity, resume, and model/runtime switch
 
-Default deployment: `cxn` on the user's machine, infer at
-`infer.cxn.sh`, workspace local. Under `"client"`:
+### 7.1 Identity
 
-- The native runtime runs in a router temp workspace on the infer
-  host. It must never be told its cwd is the user's workspace in any
-  way that makes it read its own temp files expecting user files.
-  The one permitted environment note (Claude's today: reported
-  cwd/workspace/OS) tells the model that tools act in the user's
-  environment at the user's paths; tool *results* then carry real
-  file contents back. This is exactly the Claude behavior today and
-  the note is data about tool hosting, not a `cxn` system prompt.
-- Paths in tool arguments are interpreted by `cxn` on the user's
-  machine, resolved against the ACP session workspace (never the
-  `cxn` process cwd when they differ, matching today's
-  `<fx-turn-context>` rule in spirit but enforced by tool resolution,
-  not by prompt text).
-- Shell tools run on the user's machine behind the existing
-  command admission and permission paths (R4.5 parity list applies
-  unchanged: locally executed commands are `cxn` commands).
-- If the ACP client (T3 Code) and `cxn` are themselves on different
-  machines (linked hosts), tool execution still happens where
-  `cxn` runs — the machine that owns the session workspace bindings
-  today. Tunnel mode adds no new split here.
+- `tunnel_session_id`: generated by `cxn` once per tunnel session
+  (UUID), stable across turns, switches, and `cxn` restarts within
+  the session. This is the only tunnel identity `cxn` invents.
+- Binding: `(tunnel_session_id, runtime, model)`. Router-side, the
+  binding additionally pins seat and the native session; `cxn`
+  never chooses a seat and treats `runtime_session_id` (returned by
+  the router in checkpoint/completed events) as opaque.
+- `client_turn_id`: generated by `cxn` per user turn (UUID), echoed
+  by the router in every event of that turn for correlation and
+  idempotent retry detection (section 8.5).
 
-Under `"runtime"` (co-located only), the router asserts in its
-response headers that the runtime workspace is the asserted
-workspace root on its host. `cxn` displays a persistent "tools run
-remotely" notice. If the assertion is absent, `"runtime"` is refused
-before the first turn. `cxn` must not accept a client-supplied path
-string as proof of co-location (R4.4: text `cxn` did not write is
-data, not authority — applied symmetrically to the router's claim).
+### 7.2 What each side holds
 
-### 5.4 Tool binding in `cxn`
+`cxn` holds, persisted in a downstream-owned sidecar (section 9,
+former open question 12 settled): the active selection
+`{runtime, model}`, the bindings map
+`"<runtime>:<model>" → {runtime_session_id?, state:
+live|completed|unknown}`, the display transcript (user turns
+verbatim, assistant text, reasoning as displayed, tool activity,
+permission/question outcomes, notices, usage totals), and any
+outstanding checkpoint `{checkpoint_id, kind}` so a `cxn` restart
+mid-checkpoint can re-render the prompt and still answer it.
 
-In `"client"` mode the router sends a `tool_catalog` event before
-the first parked batch: each native tool's id, name, description,
-JSON schema, and a capability kind (`read`, `write`, `shell`,
-`search`, `other`). `cxn` binds by capability kind first, then by
-normalized name, to existing local implementations (indexer-backed
-search, file read/write/edit, unified shell). Unknown or unbindable
-tools are answered with a structured error result to the runtime
-("tool not available in this host") and shown in the transcript;
-they are never executed by guessing arguments. Tool ids are
-runtime-issued and opaque to `cxn`; results return under the same
-ids. Argument and result sizes keep today's caps (R3.7).
+The router holds the live native session per binding: the vendor
+process/thread, its native memory, its seat and credential digest,
+and any outstanding runtime-side prompt behind a checkpoint. Native
+continuity lives there, not in resent history. `cxn` sends history
+only as an explicit switch handoff (section 7.3).
 
-## 6. Permissions and approvals
+### 7.3 Resume and switch semantics
 
-Two distinct permission domains exist in tunnel mode. Conflating
-them is the main security risk in this design, so they are kept
-separate:
+Resume is the default: a turn whose `(runtime, model)` matches an
+existing live binding continues that native session; `cxn` sends
+only the new user turn. Switches happen only between turns and
+never with a checkpoint outstanding (answer or cancel it first):
 
-**Domain 1 — tools `cxn` executes locally (`"client"` mode).**
-These are `cxn` actions and obey R4.1 without exception. The flow:
-router parks a batch → `cxn` maps each call to a permission target →
-the existing permission engine decides under the session permission
-mode (`ask` / `auto` / `full-access`, TUI `/permissions` modes in
-[src/builtins/modes.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/builtins/modes.zig:15)) →
-in `ask`, the TUI approval surface or ACP
-`session/request_permission` (the existing request path in
-[src/acp/jsonrpc.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/acp/jsonrpc.zig:627))
-asks the user with the runtime's own tool name, arguments summary,
-and targets; in `auto`, the existing reviewer may clear or caution
-under the same rules as today (a caution holds, never a silent
-allow, R4.2); in `full-access`, execution proceeds without a prompt
-and the transcript records that permission checks were disabled, as
-today. A denial returns a tool error result to the runtime
-("denied by user"), which the runtime sees as an ordinary tool
-failure. No `cxn` approval is ever sent to the router as a blanket
-pre-approval; approvals are per call, per target, as today.
+- **`handoff: "resume"`** — target binding exists router-side.
+  `cxn` sends no transcript. Continuity is whatever the runtime
+  kept. Used when switching back to a runtime/model used earlier.
+- **`handoff: "transcript"`** — first turn on a new runtime/model.
+  `cxn` renders a bounded handoff transcript (former open question
+  7, settled: no approval step in v1) and shows a one-line notice
+  in the transcript before sending: "Switching to <runtime>;
+  sending a <N>-turn handoff transcript." Rendering: neutral
+  `user:` / `assistant:` text lines from the display transcript,
+  most recent turns first within a fixed byte budget (initial
+  budget: 64 KiB, newest turns kept, older turns dropped), tool
+  activity summarised as one line per call
+  (`[tool <name> completed]`), no reasoning text, no raw tool
+  output. The router seeds the fresh native session with it through
+  the runtime's supported session-start surface (for Claude Code:
+  as the first user message of a new session, mirroring today's
+  `transcript()` fallback in `internal/clauderuntime/turn.go`) —
+  never by forging native history. The user's new turn follows as
+  its own unaltered `input` item.
+- **`handoff: "fresh"`** — only on explicit user request
+  (`/tunnel <runtime> --fresh` if adopted in implementation). No
+  transcript sent; the notice still shows.
 
-**Domain 2 — actions the native runtime takes on the infer host
-(`"runtime"` mode, and runtime-internal actions in any mode).**
-These are the vendor runtime's own policy domain. `cxn` cannot veto
-them and must not pretend to. The router surfaces them as
-`runtime_notice` events (tool executed remotely, file written
-remotely) rendered as transcript notices. Where the runtime has its
-own approval delegation (a server request over its protocol), the
-router relays it as a `permission_request` tunnel event and `cxn`
-shows the same TUI/ACP approval surface in *relay* form: the user's
-answering is forwarded to the runtime, but the label makes clear the
-decision executes remotely. If a runtime offers no delegation, no
-prompt is fabricated.
-
-In `"none"` mode there are no tool actions in either domain; any
-`permission_request` event is a contract violation and fails the
-turn visibly.
-
-Cancel and timeout compose: user cancel closes the HTTP request;
-the router kills or parks-expires the native session (R2.4). A
-parked session whose human never answers expires under the router's
-park timeout and the turn ends with a visible timeout notice
-(R2.3) — never an indefinite hang, and never a silent retry of the
-tool call (R3.3: never rerun a tool call with an unknown result).
-
-## 7. Model or runtime switch and context handoff
-
-### 7.1 What `cxn` holds
-
-Per tunnel session, persisted in the existing `~/.fx/sessions/`
-record (R3.4, R3.5: additive field, old sessions still readable):
-
-- `tunnel_session_id` (client-generated, stable for the session's
-  life; distinct from any runtime session id).
-- Active selection: `{tunnel: runtime|off, model, tool_execution}`.
-- Bindings map: `"<runtime>:<model>" → {router_session_id?, state:
-  live|parked|completed|unknown, last_turn_id}`. Router session ids
-  are opaque handles the router issues; `cxn` stores but never
-  interprets them.
-- Transcript: user turns verbatim, assistant text, reasoning
-  summaries as displayed, tool calls/results as executed or relayed,
-  permission outcomes, usage totals. This is the display transcript
-  and the handoff source; it is not resent as context except on an
-  explicit switch handoff (section 7.3).
-- Parked checkpoint state: pending tool call ids awaiting local
-  execution, so a `cxn` restart mid-park can resume execution and
-  deliver results (the router-side parked process may have expired;
-  then the turn fails visibly as `session_expired`, as Claude does
-  today with HTTP 409).
-
-### 7.2 What the router holds
-
-- The live native process/session per binding (parked or idle),
-  its native session id, seat, and credential digest (Claude's
-  `hub` in `session.go` is the existing model).
-- Native conversation memory inside the runtime itself. This is the
-  point of tunnel mode: continuity lives in the vendor runtime, not
-  in resent history.
-- Completed-session records for `--resume`-style continuation,
-  keyed by tunnel session + runtime + model + seat (today's Claude
-  `Binding` generalizes to this).
-
-### 7.3 Switching
-
-Switches happen only between turns, never mid-turn and never with a
-parked batch outstanding (parked calls are first executed, denied,
-or the turn is cancelled; only then may the user switch). The user
-changes model in the existing picker and/or runtime via `/tunnel`
-or the ACP `tunnel`/`model` config options. `cxn` sends the next
-turn with the new selection and a `handoff` field:
-
-- `"resume"` — the target binding already exists in the router
-  (user switches back to a runtime/model used earlier in this
-  session). The router resumes that native session; no transcript
-  is sent. Conversation continuity is whatever the runtime kept.
-- `"transcript"` — first turn on a new runtime/model. `cxn` sends a
-  bounded handoff item (section 8): the tunnel transcript rendered
-  as neutral `user`/`assistant` text, capped (suggested initial cap:
-  the most recent turns fitting a fixed byte budget, with a visible
-  truncation notice in the transcript). The router seeds the fresh
-  native session with it as its first context message through the
-  runtime's supported session-start surface — never by forging
-  native history messages the runtime did not produce. The user's
-  actual new turn follows unaltered as its own item.
-- `"fresh"` — user explicitly starts over on the new runtime (for
-  example a `/tunnel <runtime> --fresh` form, if adopted). No
-  handoff payload.
-
-`"resume"` is the default when a binding exists; otherwise
-`"transcript"`; `"fresh"` only on explicit request.
+Router restart or binding expiry: the router returns
+`session_expired` (409, section 8.6). `cxn` then retries that same
+turn exactly once with `handoff: "transcript"` naming the same
+`client_turn_id` (so the router can deduplicate), and shows a
+notice that the native session was lost and reseeded. It never
+replays a turn whose outcome is unknown beyond that one reseeded
+retry (R3.3), and never falls back to harness mode.
 
 ### 7.4 What is lost on switch
 
-Stated plainly, because the UX must not oversell continuity:
+Native memory, compaction state, prompt cache, and reasoning replay
+do not transfer; only the bounded text transcript transfers, and
+only in `transcript` mode. Tool activity on the appliance stands
+(files edited remotely stay edited); switching runtime does not
+undo, move, or re-execute anything. Usage display resets per
+binding while `cxn` keeps session totals. These losses are stated
+in the switch notice, not buried.
 
-- Native memory: compaction state, prompt cache, reasoning replay
-  items, and any runtime-internal notes do not transfer. Only the
-  text transcript transfers, and only in `"transcript"` mode.
-- Tool-call identity: ids from the old runtime are meaningless to
-  the new one. A tool result can never be delivered across a switch.
-- In-flight work: an unanswered parked batch pins the old binding;
-  switching requires settling it first (section 7.3).
-- Filesystem state under `"runtime"` mode stays in the old runtime's
-  remote workspace. Under `"client"` mode files are local and
-  unaffected — another reason `"client"` is the default.
-- Usage accounting resets per binding in display, though `cxn`
-  keeps session totals.
 
-The router restart case: bindings and live/native sessions are lost
-router-side. `cxn` detects the router's `session_expired` (or an
-unknown-binding error) on the next turn and falls back to
-`"transcript"` handoff for that turn, with a visible notice. It
-never silently replays the turn (R3.3).
+## 8. Router contract (implementable spec)
 
-## 8. Router contract proposal (to the router thread)
+Normative for the router engineer. "Vendor program" means the real
+vendor binary (Claude Code `claude`, Codex `codex app-server`, Muse
+`muse`, future `agy`). Requirements use MUST/SHOULD in the RFC 2119
+sense, inside code spans where the exact token matters.
 
-This is a proposal for the router owners, not a commitment by them.
-It is deliberately minimal: reuse `/responses`, extend the existing
-`constellation` envelope and header negotiation, add tunnel SSE
-events alongside Responses events. A dedicated `/tunnel/*` endpoint
-pair was considered and rejected for Phase 1: it would duplicate
-auth, admission, seat leasing, billing, and SSE framing that
-`/responses` already provides, and every `cxn` transport path
-(prepared-body measurement, cancel, telemetry) already terminates
-there. If the router later wants a native tunnel stream, the
-envelope fields below migrate unchanged.
+### 8.1 Capability negotiation
 
-### 8.1 Negotiation
+- `GET /models` MUST include header
+  `x-constellation-capabilities: signaling-v1, raw-tunnel-v1`
+  (tokens comma-separated; `raw-tunnel-v1` present only under the
+  conditions in section 4.1a check 1). Existing tokens unchanged.
+- Each tunnel-capable catalog entry in the `/models` JSON body MUST
+  carry additive fields: `runtime` (one of `claude-code`, `codex`,
+  `muse-code`), `tunnel: true`, and `image_input` (one of
+  `native`, `text_only`, `rejected`; section 11, question 8). Offers
+  for D5-disabled runtimes MUST NOT carry `tunnel: true`.
+- `cxn` MUST refuse tunnel mode when `raw-tunnel-v1` is absent,
+  with the section 4.1a message, before sending any tunnel request.
 
-`GET /models` responses gain a capability token alongside the
-existing ones: `x-constellation-capabilities: signaling-v1,
-raw-tunnel-v1`. Absent `raw-tunnel-v1`, tunnel mode is unavailable
-and `cxn` says so before the first turn (no silent harness
-fallback). Catalog entries for tunnel-capable offers gain (additive
-fields): `runtime` (for example `"claude-code"`), `tunnel_modes`
-(for example `["none","client"]`), and `tool_execution` support.
-`cxn` offers only advertised combinations in its pickers.
+### 8.2 Endpoints
 
-### 8.2 Request
+Exactly two endpoints participate. No new endpoint is introduced.
 
-Headers (additive): `x-constellation-tunnel: <runtime>`,
-`x-constellation-tool-execution: none|client|runtime`.
+1. `POST /responses` — one user turn, one switch-seeded turn, or
+   one checkpoint answer (section 8.4). Response is SSE
+   (`text/event-stream`) for turn/answer requests. This reuses
+   auth, admission, seat leasing, billing, deadlines, and cancel
+   plumbing already on this route.
+2. `GET /models` — negotiation only (section 8.1), as today.
 
-Body: a normal public `/responses` body restricted as in section
-4.2, plus envelope fields inside the existing `constellation`
-object:
+All other public routes MUST reject tunnel envelopes. A tunnel
+envelope on a non-`/responses` route is `invalid_tunnel_request`.
+
+### 8.3 Request shape
+
+Headers: existing `Authorization` (bearer or host-managed absence),
+`x-constellation-client: cxn`, `session-id`,
+`x-constellation-conversation-id`, plus
+`x-constellation-tunnel: <runtime>`.
+
+Body (Responses shape, restricted):
 
 ```json
-"constellation": {
-  "mode": "raw_tunnel",
-  "runtime": "claude-code",
-  "tunnel_session_id": "ts_…",
-  "client_turn_id": "ct_…",
-  "tool_execution": "client",
-  "handoff": "transcript",
-  "handoff_transcript": "…bounded text, only when handoff=transcript…"
+{
+  "model": "<concrete model id, never a constellation/* alias>",
+  "store": false,
+  "stream": true,
+  "input": [ { "role": "user", "content": "<user turn, verbatim>" } ],
+  "constellation": {
+    "mode": "raw_tunnel",
+    "runtime": "claude-code",
+    "tunnel_session_id": "<uuid>",
+    "client_turn_id": "<uuid>",
+    "handoff": "resume"
+  }
 }
 ```
 
-Rules the router must enforce (fail closed, structured errors):
+Field rules (violations are `invalid_tunnel_request`, HTTP 400,
+section 8.6; fail closed, never silently drop or rewrite):
 
-- `mode: "raw_tunnel"` requires the `raw-tunnel-v1` capability, an
-  allowlisted `runtime`, and a concrete (non-alias) model served by
-  that runtime.
-- `instructions` must be absent; present instructions are rejected
-  rather than dropped, so a buggy client cannot believe it hid a
-  prompt it actually sent (or vice versa).
-- `input` is: one user turn, optionally preceded by the handoff
-  item, optionally containing `function_call_output` items that
-  answer the currently parked batch for this binding — and nothing
-  else. Longer histories are rejected, not truncated.
-- Tool results must name parked call ids for this binding; unknown
-  or cross-binding ids fail the turn (today's Claude
-  `claude_runtime_tool_result_unmatched` discipline).
-- Session identity is `(tunnel_session_id, runtime, model, seat)`
-  router-side; the existing `session-id` /
-  `x-constellation-conversation-id` headers continue to carry the
-  `cxn` session id for telemetry correlation, while
-  `tunnel_session_id` is the tunnel binding key. They will usually
-  be equal; keeping both fields lets the router correlate without
-  conflating ACP session identity with runtime binding identity.
+- `constellation.mode` MUST be `raw_tunnel`. `runtime` MUST equal
+  the header value and MUST be an advertised tunnel runtime for
+  `model`.
+- `instructions` MUST be absent. Present instructions are rejected,
+  not dropped.
+- `tools`, `tool_choice`, `parallel_tool_calls` MUST be absent.
+- `input` MUST be exactly one of:
+  (a) one user item (the turn);
+  (b) one user item preceded by one handoff item
+  `{ "role": "user", "handoff_transcript": "<bounded text>" }`
+  (only when `handoff` is `transcript`; text capped router-side at
+  128 KiB, excess rejected, not truncated);
+  (c) empty (`[]`) when `checkpoint_answer` is present.
+  Images/attachments ride inside the user item in the existing
+  Responses content-part shapes, subject to the offer's
+  `image_input` attestation.
+- `reasoning.effort` MAY be present when the user selected an
+  effort; the router forwards it to the runtime's supported knob or
+  ignores it if the runtime has none. Unknown effort values are
+  ignored, not rejected.
+- `max_output_tokens` MAY be present; the router passes it through
+  where the runtime supports an equivalent, else ignores it.
+- Checkpoint-answer requests MUST carry
+  `"checkpoint_answer": {"checkpoint_id": "<id>", "kind":
+  "permission"|"question", ...}` (section 8.4) and MUST NOT carry
+  `handoff` or a user `input` item.
+- Size caps: total body bounded by the existing public request cap;
+  `handoff_transcript` additionally capped as above. Over-cap is
+  `invalid_tunnel_request`.
 
-### 8.3 Response events
+### 8.4 SSE events
 
-Existing Responses SSE events carry text, reasoning, and usage
-unchanged. Tunnel events are additive `event:` types on the same
-stream (unknown events are ignored by today's reducer, and the
-tunnel reducer in `cxn` must ignore unknown *Responses* events it
-does not map — both directions fail soft on extensions, hard on
-contract violations):
+Framing is standard SSE (`event:` + `data:` JSON lines), one event
+per frame. Every tunnel event's `data` MUST contain:
+`seq` (per-turn monotonic integer starting at 0), `tunnel_session_id`,
+`runtime_session_id` (once the router has bound a native session;
+`null` before), `client_turn_id`, and `runtime`. Text and reasoning
+MAY ALSO be emitted as stock Responses events
+(`response.output_text.delta`, reasoning deltas) for compatibility;
+if both forms are emitted they MUST carry identical text. `cxn`'s
+reducer consumes the tunnel events below and ignores unknown event
+types. Exactly one terminal event (`constellation.completed`,
+`constellation.checkpoint`, or `constellation.failed`) closes each
+stream; the router MUST close the HTTP body after it.
 
-- `constellation.tool_catalog` — once per binding before the first
-  parked batch: `{tools: [{id, name, description, input_schema,
-  capability}]}`. Only in `"client"` mode.
-- `constellation.tool_call` — a parked batch:
-  `{batch_id, calls: [{id, name, arguments}]}`. The stream then
-  ends the HTTP response normally (checkpoint), exactly as Claude's
-  parked `ToolCalls` result ends today's request. The turn is not
-  complete; `cxn` executes and sends the next request.
-- `constellation.permission_request` — relayed native approval
-  (domain 2, section 6): `{id, tool, summary, targets}`. Answer
-  returns on the next request as a `function_call_output`-style
-  control item naming the id. (Shape to be finalized with the
-  router; included here so `cxn`'s ACP relay surface is designed
-  against a named event, not an assumption.)
-- `constellation.runtime_notice` — `{kind, text}` for remote tool
-  execution, session resume/expiry, handoff application, and
-  co-location assertions. Notices render in the transcript; they
-  are never sent back as prompt content.
-- Terminal events: `response.completed` (turn done; includes
-  `constellation` routing fields: `runtime_session_id`,
-  `binding_state: live|completed`, usage), `response.failed` with
-  the existing structured error discipline (stable codes, no
-  provider internals — the router's current `Diagnosis` practice).
+| Event | Data fields (beyond common) | Meaning |
+|---|---|---|
+| `constellation.notice` | `kind`: `session_started`\|`session_resumed`\|`handoff_applied`\|`session_reseeded`\|`login_status`; `text`: string | Informational; render in transcript, never prompt content. `login_status` text carries the D3 status from the appliance login flow. |
+| `constellation.text_delta` | `delta`: string | Assistant text chunk. |
+| `constellation.reasoning_delta` | `delta`: string | Reasoning chunk as the runtime exposes it; empty where the runtime exposes none. |
+| `constellation.tool_start` | `tool`: {`id`, `name`, `kind`: `shell`\|`read`\|`write`\|`search`\|`web`\|`subagent`\|`other`, `summary`: string, `parent_tool_id`: string\|null} | Runtime began a tool call on the appliance. `summary` is a short human label (command or path), not full arguments. |
+| `constellation.tool_output` | `tool_id`: string, `delta`: string, `stream`: `stdout`\|`stderr`\|`progress` | Incremental tool output. Bounded per event by router cap; `cxn` caps retained display per R3.7. |
+| `constellation.tool_end` | `tool_id`: string, `status`: `success`\|`error`\|`cancelled`, `summary`: string | Tool finished. `summary` short; full output already streamed via `tool_output`. |
+| `constellation.subagent_start` | `subagent`: {`id`, `label`: string, `parent_tool_id`: string\|null} | Runtime spawned a subagent. Pair with `tool_start` kind `subagent` bearing the same id. |
+| `constellation.subagent_end` | `subagent_id`: string, `status`: `success`\|`error`\|`cancelled`, `summary`: string | Subagent finished. |
+| `constellation.permission_request` | `permission`: {`id` (= checkpoint id), `tool_name`, `summary`, `targets`: [string]} | Runtime asks permission. Always followed by `constellation.checkpoint`. |
+| `constellation.user_question` | `question`: {`id` (= checkpoint id), `prompt`: string, `options`: [{`id`, `label`}] \| null} | Runtime asks the user. `options: null` means free text. Always followed by checkpoint. |
+| `constellation.checkpoint` | `checkpoint`: {`id`, `kind`: `permission`\|`question`} | Terminal for this stream. Native session stays live awaiting the answer. |
+| `constellation.usage` | `usage`: {`input_tokens`: int\|null, `output_tokens`: int\|null, `reasoning_tokens`: int\|null, `cached_input_tokens`: int\|null} | Emitted once before terminal event when the runtime reports usage; nulls where unknown. Never fabricated. |
+| `constellation.completed` | `runtime_session_id`: string, `binding_state`: `live`\|`completed` | Turn finished normally. |
+| `constellation.failed` | `error`: {`code`, `message`, `retryable`: bool} | Turn failed; codes in section 8.6. Stable codes only, no provider internals (existing router discipline). |
 
-`cxn` detects a parked checkpoint by `constellation.tool_call`
-preceding stream end without `response.completed`. A stream that
-ends with neither is a failed turn (R3.1: say what failed).
+Answer round-trip: the next `POST /responses` for the same binding
+MUST carry `checkpoint_answer` before any new user turn:
 
-### 8.4 How infer knows, and trust boundaries
+```json
+"checkpoint_answer": {
+  "checkpoint_id": "<id from checkpoint event>",
+  "kind": "permission",
+  "decision": "allow"
+}
+```
+```json
+"checkpoint_answer": {
+  "checkpoint_id": "<id>",
+  "kind": "question",
+  "answer": "<free text verbatim>"
+}
+```
+```json
+"checkpoint_answer": {
+  "checkpoint_id": "<id>",
+  "kind": "question",
+  "selected": ["<option id>", ...]
+}
+```
 
-Infer knows a request is a tunnel turn by header + envelope `mode`,
-never by client user-agent alone. The router must treat every
-tunnel field as untrusted client input (bounded sizes, allowlisted
-runtime ids, opaque session ids it echoes but does not parse).
-Vendor credentials remain router-side seat secrets, injected into
-the native runtime process as today; `cxn` never holds them
-(R4.8). The environment note in `"client"` mode carries only
-cwd/workspace/OS strings from the session binding — the router
-should bound and treat them as labels for tool hosting, not as paths
-to open on the infer host.
+Router rules: an answer naming an unknown/finished checkpoint is
+`unknown_checkpoint` (400). A new user turn while a checkpoint is
+outstanding is `checkpoint_outstanding` (409). A valid answer
+resumes the same native session and the response streams the
+continuation under the *original* `client_turn_id`; the answer
+request's own `client_turn_id` MUST equal the original turn's (part
+of the envelope echo), else `invalid_tunnel_request`. Answers are
+delivered to the runtime verbatim; the router adds no framing text
+of its own inside the vendor protocol beyond what that protocol
+requires to encode the answer.
 
-### 8.5 Per-runtime router work implied
+### 8.5 Session identity, resume, switch (router side)
 
-- Claude Code: accept the envelope, map parked batches to
-  `constellation.tool_call`, accept results under binding identity,
-  emit `tool_catalog` from the MCP bridge definitions. Small.
-- Codex: replace the `PrepareInput` text-only restriction for tunnel
-  requests with a sessionful app-server thread per binding and a
-  delegation surface for tool calls; keep ephemeral threads for
-  non-tunnel traffic. Medium-large.
-- Muse: a sessionful mode (today: `--no-session-log`, per-turn
-  process) plus a supported tool-delegation surface, or
-  `"none"`-only until one exists. Medium-large.
-- Antigravity: run the real `agy` binary behind the contract.
-  Owned by the router thread (open question 1); tunnel mode stays
-  unavailable for this runtime until then.
+- Binding key: `(tunnel_session_id, runtime, model)` plus the
+  leased seat. One live native session per binding; a second live
+  turn on the same binding while one is in flight is rejected
+  `checkpoint_outstanding` if a checkpoint is open, else
+  `invalid_tunnel_request` (concurrent turn).
+- `handoff: "resume"` with no live/completed native session for
+  the binding: if a completed native session is resumable through
+  the runtime's own resume surface, resume it (emit
+  `session_resumed`); otherwise `session_expired` (409).
+- `handoff: "transcript"`: start a fresh native session, seed it
+  with `handoff_transcript` as first context through the runtime's
+  supported session-start surface, emit `handoff_applied`, then run
+  the user turn in that session. Idempotency: a repeated request
+  with the same `tunnel_session_id` + `client_turn_id` whose
+  original already seeded a session MUST NOT seed twice; return
+  `session_expired`-free continuation or the recorded outcome.
+- `handoff: "fresh"`: start a fresh native session, seed nothing.
+- Client disconnect mid-stream: cancel the native turn, keep the
+  binding's native session state as the runtime leaves it, emit
+  nothing further (no client). A later turn on the binding follows
+  the resume rules above; `cxn` shows the cancellation locally.
+- The router MUST NOT forward `checkpoint_answer`, handoff text, or
+  notices into any later non-tunnel request, and MUST NOT leak
+  tunnel session state across tunnel sessions or seats.
 
-## 9. Fork discipline
+### 8.6 Error and refusal codes
+
+Errors before streaming: HTTP status + JSON body
+`{"error": {"code": "<code>", "message": "<text>"}}`. Errors
+mid-stream: `constellation.failed` with the same code/message.
+`message` is display text for `cxn` to show verbatim (terminal-safe
+per R4.6 at render); `code` is the stable machine token.
+
+| Code | HTTP | Retryable | Meaning / `cxn` behaviour |
+|---|---|---|---|
+| `runtime_disabled` | 403 | no | Runtime has no real vendor program path (D5) or is not enabled on this appliance. `cxn` refuses the turn, names the runtime, offers harness mode as a separate explicit choice. |
+| `not_colocated` | 403 | no | Router is a shared host, or vendor runtimes are not enabled here (D6). `cxn` refuses with the section 4.1a guidance. |
+| `login_required` | 401 | no | No usable vendor login on the appliance (D3). `cxn` shows the router message and points to the web-app login flow; offers no credential prompt. |
+| `session_expired` | 409 | yes, once | Binding's native session is gone (restart/expiry). `cxn` retries once with `handoff: "transcript"` (section 7.3). |
+| `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. `cxn` re-renders the outstanding checkpoint. |
+| `unknown_checkpoint` | 400 | no | Answer names no open checkpoint. `cxn` shows the failure; the turn is ended visibly. |
+| `invalid_tunnel_request` | 400 | no | Envelope/field violation (section 8.3), alias model, instructions/tools present, oversize handoff. `cxn` shows code + message; this is a client bug, never auto-retried. |
+| `runtime_unavailable` | 502 | yes | Vendor binary missing/crashed on the appliance, or native session launch failed before output. `cxn` may offer manual retry; never auto-retries a turn that produced output. |
+| `runtime_failed` | 502 | no | Native turn failed after starting. Any `tool_*` events already emitted stand as history. |
+| `refusal` | 200 (streamed) | no | The runtime itself refused the turn (content refusal by the vendor model). Delivered as streamed text/`runtime_failed`-free completion where the runtime expresses it as text; where the runtime errors with a refusal class, map to this code. `cxn` shows it as the runtime's answer, no error-handler subturns. |
+
+### 8.7 Trust boundaries
+
+`tunnel_session_id`, `client_turn_id`, checkpoint ids, and handoff
+text are untrusted client input: bound sizes, treat ids as opaque,
+never parse paths out of handoff text into filesystem access.
+Vendor credentials remain appliance seat secrets injected into the
+vendor process by the router (D3); they never appear in tunnel
+events, errors, or usage. `cxn` MUST NOT send vendor credentials,
+and the router MUST NOT accept any from the client on tunnel
+requests.
+
+
+## 9. Fork discipline and implementation plan
 
 All new logic lives under `src/constellation/` (excluded from the
-upstream patch-surface count). Upstream files are touched only at
-existing downstream hook points, each labeled `downstream-hook` in
-the eventual PR description per `docs/cxn/README.md`.
+upstream patch-surface count). Baseline today is **30 upstream-owned
+files** (`scripts/patch-surface.sh`; warn 12 already exceeded, fail
+50). Upstream files are touched only at existing downstream hook
+points, labelled `downstream-hook` in each PR description. Steps
+are PR-sized and independently mergeable; each step lists its own
+patch-surface delta (cumulative worst case: 30 → 31).
 
-New downstream files:
+**Step 1 — Selection, co-location gate, capability negotiation.**
+New `src/constellation/tunnel.zig` (selection resolution:
+`--tunnel <runtime>` / `CXN_TUNNEL` / `tunnel` setting /
+`CXN_TUNNEL_APPLIANCE`; alias and `auto` rejection; loopback-or-
+declared locality check; both section 4.1a refusal messages).
+Register the flag in `src/main.zig` parsing (pattern of `--profile`,
+already counted: +0) and optionally `scripts/cli_shape_registry.json`
+(already counted: +0) per R5.1. Catalog: record `raw-tunnel-v1` and
+per-offer `runtime`/`image_input` in
+`src/constellation/catalog.zig` (downstream: +0). Tests: precedence,
+refusals, shared-host denial. Delta: **+0 files.**
 
-- `src/constellation/tunnel.zig` — selection resolution
-  (flag/env/setting/ACP), session binding map, tunnel agent-stream
-  provider (one HTTP round-trip per checkpoint; no loop, no
-  compaction, no recovery subturns), tool binding and local
-  execution dispatch through existing tool implementations.
-- `src/constellation/tunnel_transport.zig` — request serialization
-  (section 4.2 restrictions, envelope), SSE extension-event
-  reduction (`tool_catalog`, parked `tool_call`,
-  `permission_request`, `runtime_notice`), cancel/deadline handling
-  reusing `gateway_client` bounded-operation helpers as
-  `transport.zig` does today.
-- Tests inside both files (`zig build test-constellation`).
+**Step 2 — Tunnel serializer and SSE reducer (text path).**
+New `src/constellation/tunnel_transport.zig`: section 8.3 request
+building (no instructions/tools ever), section 8.4 event reduction
+for `text_delta`, `reasoning_delta`, `notice`, `usage`,
+`completed`, `failed`, mapped onto the existing stream-provider
+event sink. Fuzz target for the event parser (R3.2;
+`tests/fuzz/targets.json` — verify counted status at implementation
+time; worst case +1, see step 5). Delta: **+0 (worst +1).**
 
-Upstream touches (all at points `cxn` already hooks, so most add
-zero to the file count):
+**Step 3 — Session sidecar, resume, and switch handoff.**
+Downstream-owned `~/.fx/sessions/<id>/tunnel.json` (former question
+12, settled: no `session_codec.zig` change): selection, bindings
+map, outstanding checkpoint, display transcript needed for handoff
+rendering. Written via temp-file + atomic rename (R3.4), versioned
+(`{"version": 1, ...}`, unreadable-newer opened read-only per
+R3.5). Handoff renderer (64 KiB budget, section 7.3) and the
+once-only `session_expired` reseed retry live in `tunnel.zig`.
+Delta: **+0 files** (all downstream).
 
-| File | Change | Already counted? |
-|---|---|---|
-| `src/main.zig` | Parse `--tunnel`, route to tunnel provider selection (pattern of `--profile` at line 4756 and provider-set selection at 4802) | Yes |
-| `src/builtins/commands.zig` | `/tunnel` spec | Yes |
-| `src/core/slash_commands/command_specs.zig` or router | Dispatch wiring if not already through counted files | Yes (counted) |
-| `src/acp/server.zig` | `tunnel` config option in `configOptions` and `session/set_config_option` handling (existing constellation imports at line 56) | Yes |
-| `src/core/cli/cli_surface.zig` | Flag registration if `--tunnel` is not handled in `main.zig` parsing | Yes |
-| `scripts/cli_shape_registry.json` | Register `CXN_TUNNEL` / `--tunnel` (R5.1; `check_cli_shape`) | Yes |
-| `src/core/session/session_codec.zig` | Persist tunnel selection + bindings additively (R3.5) | **No — +1 file** |
-| `src/constellation/bundle.zig` (downstream) | Tunnel bundle variant whose `agent_stream` is the tunnel provider; harness bundle untouched | Downstream, not counted |
+**Step 4 — Checkpoint relay (permission and question).**
+`tunnel_transport.zig` reduction for `permission_request`,
+`user_question`, `checkpoint`; answer building per section 8.4.
+Rendering reuses the existing TUI approval/question surfaces; ACP
+wire reuse touches `src/acp/server.zig` / `src/acp/prompt.zig`
+(already counted: +0) for `session/request_permission` and the
+question flow in relay form. The `tunnel` config option is added
+to `configOptions` and `session/set_config_option` here as well.
+Delta: **+0 files.**
 
-Expected `scripts/patch-surface.sh` delta: baseline today is **30
-upstream-owned files** (warn budget 12 already exceeded; fail budget
-50). Tunnel mode as designed adds **at most 1 new upstream-owned
-file** (`session_codec.zig`), for an expected **31**, with the rest
-landing in already-counted files or downstream paths. Every effort
-must go to keeping it there: if the orchestrator needs a tunnel
-branch, that branch belongs behind the existing
-`agent_stream_provider` front door (a tunnel provider that does not
-loop), not inside `orchestrator.zig`. A tunnel implementation that
-requires editing the orchestrator's prompt assembly would add files
-and architectural risk (R1.1, R1.4) and should be sent back for
-redesign. The R1.4 shared-path rule (CLI, TUI, ACP, libfx share one
-code path) is satisfied because tunnel selection resolves once into
-session state consumed by the same session runtime on every surface;
-libfx gets tunnel mode only if the SDK surface is extended
-deliberately (`sdk/README.md` note then required, R5.4) — Phase 1
-does not propose SDK exposure.
+**Step 5 — Tool and subagent activity rendering.**
+Reduction for `tool_start`/`tool_output`/`tool_end`,
+`subagent_start`/`subagent_end` into transcript blocks and ACP
+tool-call updates. Preferred routing is through already-counted ACP
+files (+0); if `src/acp/tool_call_presentation.zig` must change, it
+is currently uncounted: **+1 file** (cumulative worst case 31).
+`/tunnel` slash command spec in `src/builtins/commands.zig`
+(counted: +0) lands in this or step 1.
 
-Binary size: two new downstream files plus small hooks. Estimate
-well under the 52,429-byte warning threshold (0.05 MiB) if the
-tunnel provider reuses `transport.zig` helpers instead of copying
-them; verify with the binary-size workflow numbers when code lands
-(no CI run is part of this design phase). Startup latency (R2.2):
-selection resolution is env/setting reads only; no network at
-startup, no catalog fetch added.
+**Step 6 — E2E against a fake appliance router.**
+New `tests/e2e/cxn-raw-tunnel.test.ts` (downstream-owned) with
+scripted SSE covering sections 10.2–10.5; PGSO classification
+(intentional exclusion) in `scripts/pgso/corpus.json` and
+`scripts/pgso/tests/test_corpus.py` (both already counted: +0)
+plus shard weight in `tests/e2e/ci-shard-weights.json` (counted:
++0). Delta: **+0 files.**
+
+Non-goals for every step: no orchestrator prompt-assembly edits
+(R1.1 — tunnel is a separate stream provider behind the existing
+front door that returns per round-trip and never loops), no new
+endpoint or auth flow, no vendor credential handling, no libfx SDK
+surface (R5.4 note required before any future SDK exposure). Binary
+size and startup-latency discipline per `AGENTS.md`: reuse
+`transport.zig`/`gateway_client` bounded-operation helpers rather
+than copying them; selection adds env/setting reads only, no startup
+network (R2.2).
 
 ## 10. Test plan
 
-Gate tests use a local fake infer stub and scripted SSE — no live
-network, no credentials, no real model (R7.3). The stub follows the
-existing Constellation e2e fixture pattern
-(`tests/e2e/constellation-harness.test.ts`, downstream-owned).
+Gate tests use a local fake appliance router with scripted SSE — no
+live network, no credentials, no real model (R7.3), following the
+existing Constellation e2e fixture pattern.
 
-Unit tests (in the new downstream files):
+Unit (`zig build test-constellation`, in the new downstream files):
 
-1. Serializer suppression: tunnel body has no `instructions`, no
-   `tools`, no signaling envelope; `input` is exactly one user item
-   (plus handoff/tool-output items only in their legal turns);
-   workflow-alias models are rejected before serialization.
-2. Selection precedence: flag > env > setting > off; unknown runtime
-   and unadvertised runtime/model pairs error by name.
-3. SSE reduction: text/reasoning/usage deltas map to existing
-   stream events; `tool_catalog` binds known capabilities and marks
-   unknown tools unbindable; parked `tool_call` ends the round-trip
-   as a checkpoint, not a completion; unknown extension events are
-   ignored; a stream ending with neither completion nor checkpoint
-   fails the turn.
-4. Binding map: switch-back selects `"resume"`; first switch selects
-   `"transcript"`; parked-batch-outstanding blocks switching;
-   restart (`kill -9` of `cxn` mid-park, R3.4) restores checkpoint
-   state from the session record.
-5. Fuzz: the tunnel SSE/event parser gets a `std.testing.fuzz`
-   target and `tests/fuzz/targets.json` entry (R3.2 — every decoder
-   of outside bytes). This touches `tests/fuzz/targets.json`
-   (upstream-owned, +0 files if that file is already counted;
-   verify at implementation time and note the delta).
+1. Selection/co-location: precedence flag > env > setting > off;
+   alias/`auto`/D5-disabled runtime rejected by name; shared-host
+   base URL refused; loopback passes; declared-appliance host
+   passes only on exact match; missing `raw-tunnel-v1` refused.
+2. Serializer: body never contains `instructions`, `tools`, or a
+   signaling envelope; input shapes match section 8.3 (a)/(b)/(c)
+   exactly; oversize handoff rejected client-side.
+3. Reducer: every section 8.4 event maps to the intended sink/render
+   event; unknown events ignored; stream ending without a terminal
+   event fails visibly; checkpoint terminal carries its id/kind;
+   usage nulls preserved, never fabricated.
+4. Sidecar: round-trip, atomic-rename failure leaves prior file
+   intact, newer-version file opened read-only, outstanding
+   checkpoint restored after simulated restart.
+5. Handoff renderer: budget enforcement, newest-first retention,
+   tool lines summarised without raw output, switch notice emitted.
+6. Fuzz: `std.testing.fuzz` target over tunnel SSE/event parsing
+   (R3.2) with corpus entry.
 
-E2E (new file `tests/e2e/cxn-raw-tunnel.test.ts`, classification:
-**intentional exclusion** from the PGSO training corpus — it needs a
-scripted fake-router harness and covers a rare opt-in mode; reason
-recorded in `scripts/pgso/corpus.json` and mirrored in
-`scripts/pgso/tests/test_corpus.py`, plus a shard weight in
-`tests/e2e/ci-shard-weights.json`):
+E2E (`tests/e2e/cxn-raw-tunnel.test.ts`):
 
-6. Harness regression: with tunnel off (default), a scripted turn
-   still sends instructions/tools exactly as today (byte-level
-   assertions on the stub-recorded request).
-7. Tunnel `"none"`: recorded request has no instructions/tools/
-   turn-context/signaling; stub replies with text + usage; TUI and
-   ACP transcripts show the reply; session record persists the
-   binding.
-8. Tunnel `"client"` (Claude-shaped stub): stub sends
-   `tool_catalog`, then parks on a file-read call; in `ask` mode the
-   ACP client receives `session/request_permission`; deny returns
-   an error result and the runtime continues; allow executes the
-   read locally in the fixture workspace and the result reaches the
-   stub under the same call id; `response.completed` ends the turn.
-9. Switch: turn on runtime A, switch to runtime B (first turn
-   carries handoff, stub asserts the handoff item exists and the
-   user turn is byte-identical to what the test submitted), switch
-   back to A (stub asserts resume, no handoff resent).
-10. Failure paths: router without `raw-tunnel-v1` → clear pre-turn
-    error, no harness fallback request sent; `session_expired`
-    mid-session → one visible `transcript` retry, no silent replay;
-    cancel during a parked batch → stub sees disconnect, transcript
-    shows cancellation, no tool executed after cancel (R2.3, R2.4).
+7. Harness regression: tunnel off sends today's instructions/tools
+   byte-for-byte against the stub recording.
+8. Text turn: stub streams text/reasoning/usage; recorded request
+   has no instructions/tools/turn-context/signaling; TUI and ACP
+   transcripts show the turn; binding persisted.
+9. Tool activity: stub streams `tool_start`/`tool_output`/
+   `tool_end` (including a subagent pair); transcript and ACP
+   tool-call updates render them; stub asserts `cxn` sent no tool
+   results back.
+10. Checkpoint round-trip: permission checkpoint → ACP
+    `session/request_permission` → deny answer → continuation
+    streams to completion; question checkpoint with options →
+    selected answer → completion; answer with unknown checkpoint
+    id → `unknown_checkpoint` shown, turn ended visibly.
+11. Switch and expiry: A → B carries handoff item and byte-identical
+    user turn; B → A resumes with no handoff resent; stub-forced
+    `session_expired` triggers exactly one reseeded retry with the
+    same `client_turn_id`.
+12. Refusals: shared-host base URL and missing capability refuse
+    pre-turn with zero tunnel requests sent; `runtime_disabled`,
+    `not_colocated`, `login_required` each render their message and
+    send no retry; cancel mid-stream reaches the stub as disconnect
+    and no further request follows.
 
-Manual verification before claiming ready (per `AGENTS.md` Declaring
-Work Ready): build ReleaseSafe, run focused tests, run
-`zig build test-constellation`, run the real binary against the
-fake stub through one TUI interaction and one ACP interaction, and
-confirm stderr is clean. Live-router verification is a separate,
-credentialed step owned by the router thread's coordination; this
-design does not claim it.
+Manual verification per `AGENTS.md` Declaring Work Ready before
+claiming any step ready: ReleaseSafe build, focused tests,
+`zig build test-constellation`, run `./zig-out/bin/cxn` against the
+fake appliance through one TUI and one ACP interaction, clean
+stderr. Live appliance verification is credentialed and coordinated
+with the router thread; not claimed here.
 
-No TLA+ model is proposed for Phase 2: tunnel mode adds no new
-two-actor state machine beyond the existing session/binding
-persistence (R7.2). If the parked-checkpoint protocol grows a
-second actor (router-held live process plus `cxn`-held checkpoint
-across restarts), revisit with a model then.
+## 11. Settled questions, concrete proposals, and what remains open
 
-## 11. Open questions
+Settled by operator decision (v1 numbering): 1 (agy omitted until
+real binary; D5), 2 (D4: no client-side hosting at all), 3 (moot as
+asked; sessionful native sessions required, section 8.5), 4 (D4:
+Muse runs its own tools router-side; text-only in `cxn` until
+advertised), 6 (workspace capture: dropped in tunnel mode — the
+runtime's tool events are the display record; `cxn` capture would
+diff the appliance-adjacent local tree for no prompt purpose),
+7 (bounded notice, no approval step, section 7.3), 9 (aliases and
+`auto` rejected in v1), 10 (section 4.1a).
 
-1. **Antigravity binary:** When will the router replace the
-   `internal/antigravity` wire reimplementation with the real `agy`
-   binary, and will `agy` expose a supported delegation interface
-   (ACP, headless tool hosting) compatible with sections 5 and 8?
-   Until then, is `antigravity` listed as unavailable in tunnel mode,
-   or omitted from the picker entirely?
-2. **Compliance per runtime:** For each runtime, does `"client"`
-   tool hosting through its delegation surface stay within the
-   vendor's terms (Antigravity's in particular), and who signs off —
-   router owners, or a separate legal review? Does `"runtime"` mode
-   change that answer for any runtime?
-3. **Codex delegation:** Which Codex app-server mechanism carries
-   parked tool calls and permission relay (dynamic tools, server
-   requests, or another surface), and can a sessionful thread
-   survive across HTTP round-trips the way Claude's parked process
-   does, or must the router hold it open on one long-lived stream?
-4. **Muse delegation:** Does Muse expose any supported
-   tool-hosting or sessionful mode, or is it `"none"`-only for the
-   foreseeable future? What replaces `--no-session-log` and preset
-   `empty` for a tunnel session?
-5. **Permission relay shape:** For domain-2 approvals (section 6),
-   what is the exact event/control-item shape, and which runtimes
-   can round-trip an answer mid-turn versus only at a checkpoint?
-6. **Workspace capture:** Should `cxn` keep its start/end workspace
-   capture in tunnel mode purely for transcript diff display, and
-   does that violate the "no agent loop of its own" goal as users
-   perceive it?
-7. **Handoff fidelity:** What byte/turn budget for
-   `handoff_transcript`, who renders it (cxn-side neutral text, as
-   proposed, or router-side per-runtime seeding), and must the user
-   see and approve it before it is sent on switch?
-8. **Images and attachments:** Do tunnel turns forward image
-   attachments unaltered on every runtime, or do some runtimes
-   require router-side translation that would make the turn
-   "altered" in a way the user must be told about?
-9. **Alias models:** Is rejecting `constellation/auto|smart|
-   efficient` in tunnel mode (section 4.2) the right product call,
-   or should `auto` mean "router picks a runtime for this turn"
-   with the chosen runtime shown in the transcript?
-10. **`"runtime"` co-location proof:** What exactly can the router
-    assert (host identity, workspace root equality) that `cxn` can
-    verify without trusting a path string, and is that assertion
-    strong enough to enable remote tool execution at all in Phase 2?
-11. **Subagents and questions:** When a native runtime spawns its
-    own subagent or asks the user a question, how do those surface
-    in TUI/ACP (nested transcript blocks? plain notices?), and is
-    the existing `ask_user_question` ACP flow reusable in relay
-    form?
-12. **Session codec field:** Is `session_codec.zig` the right owner
-    for the binding map, or does an existing downstream-owned
-    session sidecar (under `~/.fx/sessions/<id>/`, excluded from
-    upstream counts where the format allows) avoid the +1 patch
-    surface file?
+Concrete proposals for the four questions left to this design:
+
+8. **Images.** The router attests per offer via catalog
+   `image_input` (`native` / `text_only` / `rejected`, section
+   8.1). `native`: forward attachments unaltered in Responses
+   content parts. `text_only`: `cxn` shows a pre-turn notice
+   ("<runtime> cannot receive images in tunnel mode; attachments
+   will be dropped") and sends the text turn only — dropping is
+   announced, never silent (R3.8). `rejected`: `cxn` refuses the
+   turn before sending with the runtime and model named. `cxn`
+   never converts, describes, or placeholders images itself.
+11. **Subagents and questions.** Subagents render as nested tool
+   activity: `subagent_start`/`subagent_end` events paired with a
+   `tool_start` of kind `subagent` (section 8.4), displayed as an
+   indented transcript block with its own tool events beneath it,
+   and as ACP tool-call updates with the parent tool id. Questions
+   use the checkpoint relay (section 6) through the existing TUI
+   question surface and the ACP client question flow in relay form;
+   no new surface is invented.
+12. **Binding storage.** Downstream sidecar
+   `~/.fx/sessions/<id>/tunnel.json` owned by
+   `src/constellation/tunnel.zig` (step 3, section 9), avoiding any
+   `session_codec.zig` change and its patch-surface cost.
+5. **Permission relay shape.** Section 8.4 `checkpoint_answer`
+   round-trip on the next `POST /responses` for the same binding;
+   checkpoint-terminal streams (no long-lived bidirectional socket
+   in v1); `auto`/`full-access` do not auto-answer (section 6).
+
+Remaining open questions:
+
+1. Claude Code checkpoint mechanics: which vendor surface pauses
+   Claude for permission/question mid-turn headlessly on the pinned
+   version, and does answering continue the same process or require
+   session resume? The contract is agnostic; the router spike
+   decides.
+2. Codex sessionful threads: lifetime, resume surface, and tool
+   enablement flags on the pinned `codex app-server` version
+   (router-side spike, D5 order second).
+3. Muse: which flags enable its own tools and sessionful runs on
+   the pinned version, replacing `--disable-*`/`--no-session-log`?
+4. Checkpoint timeout value and expiry behaviour per runtime
+   (router default proposal: 10 minutes, then `notice` + session
+   end), and whether expiry preserves the binding for resume.
+5. Handoff seeding quality for Claude: first-user-message seeding
+   (proposed) versus any supported session-import surface the
+   pinned binary offers.
+6. Whether `/tunnel <runtime> --fresh` syntax is adopted, or fresh
+   starts use a separate command form.
+7. ACP clients without a question flow: is TUI-prompt fallback
+   acceptable for ACP sessions, or must question checkpoints fail
+   the turn on such clients?
+8. Declared-appliance sync proof: section 4.1a check 2 trusts the
+   user's declaration that a remote appliance host holds the
+   workspace. Is a stronger attestation (router-signed workspace
+   identity echoed in catalog) required before `runtime` tool
+   execution against a non-loopback appliance is offered?
 
 ## 12. Non-goals for Phase 1
 
-- No code, no router changes, no PR. This document is the deliverable.
-- No design around the Antigravity wire reimplementation.
-- No new endpoint, no new auth flow, no vendor credential handling
-  in `cxn`.
-- No TUI/ACP visual redesign: tunnel output renders through the
-  existing transcript and notification paths.
+- No code, no router changes, no PR from this phase. This document
+  is the deliverable.
+- No client-side tool execution, parking, or tool-schema sending in
+  tunnel mode, under any configuration (D4).
+- No tunnel mode against the shared `infer.cxn.sh` host (D6).
+- No Antigravity/Codex-direct/SuperGrok/Cursor/Zen tunnel offers
+  until real vendor programs exist (D5).
+- No new endpoint, auth flow, vendor login, or credential handling
+  in `cxn` (D3).
 - No revival of the archived local-console work
   (`src/constellation/tui.zig` and siblings stay frozen).
-
-
