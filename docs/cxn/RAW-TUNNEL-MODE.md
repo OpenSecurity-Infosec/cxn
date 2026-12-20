@@ -1101,3 +1101,35 @@ Remaining open questions:
   in `cxn` (D3).
 - No revival of the archived local-console work
   (`src/constellation/tui.zig` and siblings stay frozen).
+
+## 13. Implementation status (Plan A, operator machine)
+
+Implemented in `cxn` on the design branch, verified against a fake
+appliance (breadcrumbs: `src/constellation/tunnel.zig`,
+`src/constellation/tunnel_transport.zig`,
+`tests/e2e/cxn-raw-tunnel.test.ts`):
+
+- Selection: `--tunnel <runtime>` / `CXN_TUNNEL` / `FX_MODEL` pinning;
+  three-model allowlist (`anthropic/claude-opus-5-5` →
+  `claude-code`; `gpt-6.3-astra`, `muse-ember-1.1` → `muse-code`).
+- Gate: loopback-or-declared-appliance locality plus the
+  `raw-tunnel-v1` catalog capability, with the section 4.1a refusal
+  messages; catalog and ACP model options filtered to the allowlist.
+- Transport/runner: section 8.3 serializer (never instructions or
+  tools), section 8.4 SSE reduction, permission checkpoint via ACP
+  `session/request_permission`, question checkpoint via direct
+  `elicitation/create` where the client supports form elicitation,
+  `session_expired` one-time transcript reseed, sidecar state at
+  `~/.fx/tunnel-sessions/`.
+- Live T3 wiring on the operator machine: three ACP-registry
+  instances (`cxn-opus`, `cxn-astra`, `cxn-ember`) launching
+  `~/.t3/bin/cxn-tunnel-*` with `iconUrl` set to the provider logo
+  (Anthropic for Opus, Meta for the Muse models), because T3
+  resolves one icon per provider instance, not per model.
+
+Not yet live: an appliance serving section 8 (router B2). Against
+the shared `infer.cxn.sh` host the gate refuses tunnel turns with a
+visible notice, by design (D6). Interactive TUI tunnel sessions and
+`cxn ask --tunnel` are not implemented; ACP/T3 is the v1 surface.
+Patch-surface delta for this implementation: +0 upstream-owned
+files (all upstream touches are in already-counted hook files).

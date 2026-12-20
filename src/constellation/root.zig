@@ -21,6 +21,8 @@ pub const release = @import("release.zig");
 pub const upgrade = @import("upgrade.zig");
 pub const login = @import("login.zig");
 pub const acp_auth = @import("acp_auth.zig");
+pub const tunnel = @import("tunnel.zig");
+pub const tunnel_transport = @import("tunnel_transport.zig");
 
 pub const product_name = "constellation";
 pub const mvp_scope = "Constellation-exclusive agent harness underneath T3 Code backed by Constellation Router";
@@ -46,6 +48,8 @@ test {
     _ = upgrade;
     _ = login;
     _ = acp_auth;
+    _ = tunnel;
+    _ = tunnel_transport;
     _ = @import("tui_render_tests.zig");
 }
 

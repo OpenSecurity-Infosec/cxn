@@ -11,6 +11,7 @@
   { "file": "config-persistence.test.ts", "weight": 64 },
   { "file": "configured-providers.test.ts", "weight": 3 },
   { "file": "constellation-harness.test.ts", "weight": 8 },
+  { "file": "cxn-raw-tunnel.test.ts", "weight": 4 },
   { "file": "context-limits-live.test.ts", "weight": 1 },
   { "file": "cxn-console.test.ts", "weight": 5 },
   { "file": "doctor.test.ts", "weight": 20 },

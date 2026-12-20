@@ -1,6 +1,7 @@
 {
   "version": 1,
   "intentional_exclusions": {
+  "cxn-raw-tunnel.test.ts": "Downstream Constellation tunnel suite against a scripted fake appliance; certifies the untouched vendor-runtime contract rather than fx hot-path behavior.",
     "ci-shards.test.ts": "The suite validates the E2E shard planner rather than fx runtime behavior.",
     "context-limits-live.test.ts": "The suite requires a real model credential and live provider responses.",
     "notifications.test.ts": "Sound-related tests are prohibited on the production training host.",

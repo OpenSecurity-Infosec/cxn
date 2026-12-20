@@ -36,6 +36,7 @@ const server = @import("server.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const sessions = @import("sessions.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_tunnel = @import("../constellation/tunnel.zig");
 const constellation_acp_auth = @import("../constellation/acp_auth.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
@@ -1264,6 +1265,13 @@ pub fn handlePrompt(
         .current_prompt_input = &prompt_input,
     };
     defer ctx.deinitPublishedToolCalls();
+
+    // Downstream hook (cxn): raw tunnel sessions run through the
+    // Constellation tunnel runner instead of the harness worker.
+    // The vendor runtime owns prompt, tools, and loop (D4).
+    if (constellation_tunnel.activeOfferForModel(session.model)) |offer| {
+        return handleTunnelPrompt(&ctx, session, offer, prompt_input);
+    }
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
@@ -2787,6 +2795,199 @@ const TestReviewTurn = struct {
         };
     }
 };
+
+// Downstream hook (cxn): raw tunnel turn over ACP. Events from the
+// vendor runtime are relayed as session updates; permission and
+// question checkpoints go through the client's permission and
+// elicitation channels and the answers return to the runtime.
+const TunnelAcpBridge = struct {
+    acp: *AcpContext,
+    permission_counter: u64 = 0,
+
+    fn onText(raw: *anyopaque, text: []const u8) anyerror!void {
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        try self.acp.sendAgentText(self.acp.assistantMessageId(), text);
+    }
+
+    fn onReasoning(raw: *anyopaque, text: []const u8) anyerror!void {
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        var out: std.Io.Writer.Allocating = .init(self.acp.alloc);
+        defer out.deinit();
+        try acp_types.writeAgentThoughtChunk(&out.writer, text);
+        try self.acp.sendUpdate(out.writer.buffered());
+    }
+
+    fn onNotice(raw: *anyopaque, text: []const u8) anyerror!void {
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        try self.acp.sendNotice(text);
+    }
+
+    fn onToolStart(raw: *anyopaque, id: []const u8, name: []const u8, kind: []const u8, summary: []const u8) anyerror!void {
+        _ = kind;
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        var out: std.Io.Writer.Allocating = .init(self.acp.alloc);
+        defer out.deinit();
+        const title = if (summary.len > 0) summary else name;
+        try acp_types.writeToolCall(&out.writer, id, name, title, mapToolKind(name), .pending, null, .{});
+        try self.acp.sendUpdate(out.writer.buffered());
+    }
+
+    fn onToolOutput(raw: *anyopaque, id: []const u8, delta: []const u8, is_stderr: bool) anyerror!void {
+        _ = is_stderr;
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        var out: std.Io.Writer.Allocating = .init(self.acp.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallUpdate(&out.writer, id, .in_progress, delta);
+        try self.acp.sendUpdate(out.writer.buffered());
+    }
+
+    fn onToolEnd(raw: *anyopaque, id: []const u8, status: []const u8, summary: []const u8) anyerror!void {
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        var out: std.Io.Writer.Allocating = .init(self.acp.alloc);
+        defer out.deinit();
+        const ok = std.mem.eql(u8, status, "success") or std.mem.eql(u8, status, "completed");
+        try acp_types.writeToolCallUpdate(&out.writer, id, if (ok) .completed else .failed, if (summary.len > 0) summary else null);
+        try self.acp.sendUpdate(out.writer.buffered());
+    }
+
+    fn requestPermission(raw: *anyopaque, alloc: Allocator, tool_name: []const u8, summary: []const u8) anyerror!bool {
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        const state = self.acp.state;
+        const request_id = server.beginPermissionRequest(state) orelse return false;
+        errdefer {
+            server.cancelPermissionRequest(state, request_id);
+            _ = server.awaitPermissionDecision(state, request_id);
+        }
+        self.permission_counter += 1;
+        var params: std.Io.Writer.Allocating = .init(alloc);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try jsonrpc.writeJsonStr(self.acp.session_id, &params.writer);
+        try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
+        const tool_call_id = try alloc.print("tunnel-permission-{d}", .{self.permission_counter});
+        defer alloc.free(tool_call_id);
+        try jsonrpc.writeJsonStr(tool_call_id, &params.writer);
+        try params.writer.writeAll(",\"name\":");
+        try jsonrpc.writeJsonStr(tool_name, &params.writer);
+        try params.writer.writeAll(",\"title\":");
+        try jsonrpc.writeJsonStr(if (summary.len > 0) summary else tool_name, &params.writer);
+        try params.writer.writeAll(",\"kind\":\"other\",\"status\":\"pending\",\"rawInput\":{\"tool\":");
+        try jsonrpc.writeJsonStr(tool_name, &params.writer);
+        try params.writer.writeAll(",\"summary\":");
+        try jsonrpc.writeJsonStr(summary, &params.writer);
+        try params.writer.writeAll("}},\"options\":[");
+        try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
+        try params.writer.writeByte(',');
+        try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
+        try params.writer.writeAll("]}");
+        try state.writer.writeRequest(
+            alloc,
+            .{ .integer = @intCast(request_id) },
+            "session/request_permission",
+            params.writer.buffered(),
+        );
+        const decision = server.awaitPermissionDecision(state, request_id);
+        return !decision.isDenied();
+    }
+
+    fn requestQuestion(raw: *anyopaque, alloc: Allocator, prompt: []const u8) anyerror![]u8 {
+        const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
+        const state = self.acp.state;
+        if (!state.client_elicitation.form) {
+            try self.acp.sendNotice("The runtime asked a question, but this client cannot answer questions. Sending an empty answer.");
+            return alloc.dupe(u8, "");
+        }
+        const outbound_id = (server.beginOutboundRequest(state, .elicitation) catch null) orelse {
+            return alloc.dupe(u8, "");
+        };
+        var awaiting = true;
+        errdefer if (awaiting) {
+            server.cancelOutboundRequest(state, outbound_id);
+            if (server.awaitOutboundResponse(state, outbound_id, .elicitation)) |owned| {
+                var response = owned;
+                response.deinit(state.alloc);
+            }
+        };
+        var params: std.Io.Writer.Allocating = .init(alloc);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try jsonrpc.writeJsonStr(self.acp.session_id, &params.writer);
+        try params.writer.writeAll(",\"mode\":\"form\",\"message\":");
+        try jsonrpc.writeJsonStr(prompt, &params.writer);
+        try params.writer.writeAll(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\",\"title\":\"Answer\"}},\"required\":[\"answer\"]}}");
+        try state.writer.writeRequest(
+            alloc,
+            .{ .integer = @intCast(outbound_id) },
+            "elicitation/create",
+            params.writer.buffered(),
+        );
+        const maybe_response = server.awaitOutboundResponse(state, outbound_id, .elicitation);
+        awaiting = false;
+        var response = maybe_response orelse return alloc.dupe(u8, "");
+        defer response.deinit(state.alloc);
+        if (response.cancelled or response.error_json != null) return alloc.dupe(u8, "");
+        const result_json = response.result_json orelse return alloc.dupe(u8, "");
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, result_json, .{}) catch return alloc.dupe(u8, "");
+        defer parsed.deinit();
+        if (parsed.value != .object) return alloc.dupe(u8, "");
+        const content = parsed.value.object.get("content") orelse return alloc.dupe(u8, "");
+        if (content != .object) return alloc.dupe(u8, "");
+        const answer = content.object.get("answer") orelse return alloc.dupe(u8, "");
+        if (answer != .string) return alloc.dupe(u8, "");
+        return alloc.dupe(u8, answer.string);
+    }
+};
+
+fn handleTunnelPrompt(
+    ctx: *AcpContext,
+    session: *server.ActiveSessionState,
+    offer: constellation_tunnel.Offer,
+    prompt_input: ParsedPromptInput,
+) !TerminalOutcome {
+    const alloc = ctx.state.alloc;
+    if (prompt_input.images.len > 0) {
+        ctx.sendNotice("Tunnel mode v1 does not forward image attachments; sending the text turn only.") catch {};
+    }
+    var tunnel_state = constellation_tunnel.SessionState.load(alloc, session.session_id) catch {
+        return .{ .rpc_error = .{ .code = ErrorCode.internal_error, .message = "Tunnel session state unavailable" } };
+    };
+    defer tunnel_state.deinit();
+
+    var bridge = TunnelAcpBridge{ .acp = ctx };
+    const callbacks = constellation_tunnel.Callbacks{
+        .ctx = @ptrCast(&bridge),
+        .on_text = TunnelAcpBridge.onText,
+        .on_reasoning = TunnelAcpBridge.onReasoning,
+        .on_notice = TunnelAcpBridge.onNotice,
+        .on_tool_start = TunnelAcpBridge.onToolStart,
+        .on_tool_output = TunnelAcpBridge.onToolOutput,
+        .on_tool_end = TunnelAcpBridge.onToolEnd,
+        .request_permission = TunnelAcpBridge.requestPermission,
+        .request_question = TunnelAcpBridge.requestQuestion,
+        .cancel_flag = &session.cancel_flag,
+    };
+    const effort_label = session.effort.label();
+    var outcome = constellation_tunnel.runTurn(
+        alloc,
+        &tunnel_state,
+        offer,
+        constellation_tunnel.normalizeTunnelModel(session.model),
+        prompt_input.text,
+        effort_label,
+        &callbacks,
+    ) catch |err| {
+        const message = switch (err) {
+            error.TunnelRefused => "Tunnel mode refused (see notice above).",
+            error.TunnelNoTerminal => "Tunnel stream ended without a terminal event.",
+            error.MissingConstellationApiKey => "Tunnel mode needs a Constellation API key.",
+            else => "Tunnel turn failed.",
+        };
+        ctx.sendNotice(message) catch {};
+        return .{ .stop_reason = .refused };
+    };
+    defer outcome.deinit(alloc);
+    return .{ .stop_reason = if (outcome.cancelled) .cancelled else .end_turn };
+}
 
 fn requestAcpPermission(
     raw_ctx: *anyopaque,

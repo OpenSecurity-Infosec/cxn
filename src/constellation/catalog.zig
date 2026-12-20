@@ -10,6 +10,7 @@ const types = @import("../core/shared/types.zig");
 const gateway_client = @import("../gateway/client.zig");
 const runtime = @import("runtime.zig");
 const signaling = @import("signaling.zig");
+const tunnel = @import("tunnel.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -271,6 +272,11 @@ const FetchOperation = struct {
                 if (std.ascii.findIgnoreCase(header.value, "signaling-v1") != null) {
                     supports_signaling_v1 = true;
                 }
+                if (std.ascii.findIgnoreCase(header.value, "raw-tunnel-v1") != null) {
+                    tunnel.setRouterSupportsTunnel(true);
+                } else {
+                    tunnel.setRouterSupportsTunnel(false);
+                }
                 if (std.ascii.findIgnoreCase(header.value, "refusal-codes-v1") != null) {
                     supports_refusal_codes_v1 = true;
                 }
@@ -355,6 +361,18 @@ fn parseCatalogValue(
             .context_window = context_window,
             .max_tokens = max_tokens,
         });
+    }
+    // Raw tunnel mode offers exactly the v1 allowlist models.
+    if (tunnel.isTunnelSelected()) {
+        var i: usize = 0;
+        while (i < catalog.items.len) {
+            if (tunnel.lookupOffer(catalog.items[i].id) == null) {
+                const removed = catalog.swapRemove(i);
+                model_catalog.freeModelCatalogEntry(alloc, removed);
+            } else {
+                i += 1;
+            }
+        }
     }
     return catalog;
 }

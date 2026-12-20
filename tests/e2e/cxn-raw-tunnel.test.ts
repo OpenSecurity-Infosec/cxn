@@ -1,0 +1,308 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const CXN_BIN = resolve(import.meta.dirname, "../../zig-out/bin/cxn");
+const TIMEOUT = 30_000;
+
+interface RecordedRequest {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown> | null;
+}
+
+function tunnelSse(events: Array<Record<string, unknown>>): string {
+  return (
+    events.map((event) => `event: constellation.${event.kind as string}\ndata: ${JSON.stringify(event.data)}\n\n`).join("") +
+    "data: [DONE]\n\n"
+  );
+}
+
+function ev(kind: string, data: Record<string, unknown>): Record<string, unknown> {
+  return { kind, data: { seq: 0, tunnel_session_id: "ts-e2e", runtime_session_id: "rs-1", client_turn_id: "ct-e2e", runtime: "claude-code", ...data } };
+}
+
+const TUNNEL_MODELS = [
+  { id: "anthropic/claude-opus-5-5", object: "model", owned_by: "claude", runtime: "claude-code", tunnel: true, image_input: "native" },
+  { id: "gpt-6.3-astra", object: "model", owned_by: "muse", runtime: "muse-code", tunnel: true, image_input: "text_only" },
+  { id: "muse-ember-1.1", object: "model", owned_by: "muse", runtime: "muse-code", tunnel: true, image_input: "native" },
+  { id: "constellation/auto", object: "model", owned_by: "constellation" },
+  { id: "openai/gpt-5.4", object: "model", owned_by: "codex" },
+];
+
+function startFakeAppliance(turns: string[], options: { tunnelCapability?: boolean } = {}) {
+  const requests: RecordedRequest[] = [];
+  let turnIndex = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const headers: Record<string, string> = {};
+      req.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      const text = req.method === "POST" ? await req.text() : "";
+      const body = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+      requests.push({ method: req.method, path: url.pathname, headers, body });
+      if (req.method === "GET" && url.pathname === "/api/v1/models") {
+        return new Response(JSON.stringify({ object: "list", data: TUNNEL_MODELS }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-constellation-capabilities": options.tunnelCapability === false ? "signaling-v1" : "signaling-v1, raw-tunnel-v1",
+          },
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/api/v1/responses") {
+        const sse = turns[turnIndex++];
+        if (!sse) {
+          return new Response(JSON.stringify({ error: { code: "no_stub_turn", message: "no stub turn" } }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response("{}", { status: 404, headers: { "content-type": "application/json" } });
+    },
+  });
+  return { baseUrl: `http://127.0.0.1:${server.port}/api/v1`, requests, stop: () => server.stop(true) };
+}
+
+function cleanEnv(overrides: Record<string, string | undefined>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (key.startsWith("AI_GATEWAY_") || key.startsWith("VERCEL_") || key.startsWith("FX_") || key.startsWith("CXN_") || key.startsWith("CONSTELLATION_") || key === "XDG_CONFIG_HOME") continue;
+    env[key] = value;
+  }
+  env.FX_AUTO_UPGRADE = "0";
+  env.FX_SOUND = "0";
+  env.FX_SKIP_ONBOARDING = "1";
+  env.NO_COLOR = "1";
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+class AcpClient {
+  private proc: ChildProcess;
+  private buffer = "";
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  public notifications: Array<{ method: string; params: any }> = [];
+  public serverRequests: Array<{ method: string; params: any }> = [];
+  public stderr = "";
+
+  constructor(cwd: string, env: Record<string, string>) {
+    this.proc = nodeSpawn(CXN_BIN, ["acp"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    this.proc.stderr?.on("data", (chunk: Buffer) => {
+      this.stderr += chunk.toString("utf8");
+    });
+    this.proc.stdout?.on("data", (chunk: Buffer) => {
+      this.buffer += chunk.toString("utf8");
+      while (true) {
+        const newline = this.buffer.indexOf("\n");
+        if (newline < 0) break;
+        const line = this.buffer.slice(0, newline).trim();
+        this.buffer = this.buffer.slice(newline + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && msg.method === undefined && this.pending.has(msg.id)) {
+          const waiter = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          waiter.resolve(msg);
+        } else if (msg.method && msg.id !== undefined) {
+          // Server -> client request (permission / elicitation).
+          this.serverRequests.push({ method: msg.method, params: msg.params });
+          const result =
+            msg.method === "session/request_permission"
+              ? { outcome: { outcome: "selected", optionId: "reject_once" } }
+              : { action: "accept", content: { answer: "yes please" } };
+          this.proc.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+        } else if (msg.method) {
+          this.notifications.push({ method: msg.method, params: msg.params });
+        }
+      }
+    });
+    this.proc.on("exit", (code) => {
+      for (const waiter of this.pending.values()) {
+        waiter.reject(new Error(`cxn acp exited early with code ${code}; stderr=${this.stderr}`));
+      }
+      this.pending.clear();
+    });
+  }
+
+  request(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+    return new Promise((resolvePromise, reject) => {
+      this.pending.set(id, { resolve: resolvePromise, reject });
+      this.proc.stdin!.write(payload);
+    });
+  }
+
+  async close(): Promise<number | null> {
+    if (this.proc.exitCode !== null) return this.proc.exitCode;
+    this.proc.stdin?.end();
+    return new Promise((resolvePromise) => {
+      const timer = setTimeout(() => this.proc.kill("SIGKILL"), 5_000);
+      this.proc.once("exit", (code) => {
+        clearTimeout(timer);
+        resolvePromise(code);
+      });
+    });
+  }
+}
+
+const cleanupDirs: string[] = [];
+const cleanupRouters: Array<() => void> = [];
+const cleanupClients: AcpClient[] = [];
+
+function makeTempEnv(): { homeDir: string; workDir: string } {
+  const root = mkdtempSync(join(tmpdir(), "cxn-tunnel-"));
+  cleanupDirs.push(root);
+  const homeDir = join(root, "home");
+  const workDir = join(root, "work");
+  mkdirSync(join(homeDir, ".fx"), { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  return { homeDir, workDir };
+}
+
+afterEach(async () => {
+  while (cleanupClients.length > 0) await cleanupClients.pop()!.close();
+  while (cleanupRouters.length > 0) cleanupRouters.pop()!();
+  while (cleanupDirs.length > 0) rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+});
+
+async function startTunnelSession(appliance: ReturnType<typeof startFakeAppliance>, homeDir: string, workDir: string) {
+  const client = new AcpClient(
+    workDir,
+    cleanEnv({
+      HOME: homeDir,
+      CXN_ROUTER_URL: appliance.baseUrl,
+      CXN_API_KEY: "tunnel-test-key",
+      CXN_TUNNEL: "claude-code",
+    }),
+  );
+  cleanupClients.push(client);
+  const initResp = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  expect(initResp.error).toBeUndefined();
+  const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+  expect(newResp.error).toBeUndefined();
+  const sessionId = newResp.result.sessionId as string;
+  const setModel = await client.request("session/set_config_option", {
+    sessionId,
+    configId: "model",
+    value: "anthropic/claude-opus-5-5",
+  });
+  expect(setModel.error).toBeUndefined();
+  return { client, sessionId, newResp };
+}
+
+describe("cxn raw tunnel mode", () => {
+  test("offers only the three tunnel models and sends an unaltered turn with no instructions or tools", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const appliance = startFakeAppliance([
+      tunnelSse([
+        ev("notice", { kind: "session_started", text: "started" }),
+        ev("reasoning_delta", { delta: "thinking " }),
+        ev("text_delta", { delta: "hello " }),
+        ev("tool_start", { tool: { id: "t1", name: "Read", kind: "read", summary: "README.md", parent_tool_id: null } }),
+        ev("tool_output", { tool_id: "t1", delta: "file body", stream: "stdout" }),
+        ev("tool_end", { tool_id: "t1", status: "success", summary: "read 9 bytes" }),
+        ev("usage", { usage: { input_tokens: 10, output_tokens: 5, reasoning_tokens: null, cached_input_tokens: null } }),
+        ev("completed", { binding_state: "live" }),
+      ]),
+    ]);
+    cleanupRouters.push(appliance.stop);
+    const { client, sessionId, newResp } = await startTunnelSession(appliance, homeDir, workDir);
+
+    const modelOpt = newResp.result.configOptions.find((opt: any) => opt.id === "model");
+    expect(modelOpt.options.map((o: any) => o.value)).toEqual(["anthropic/claude-opus-5-5", "gpt-6.3-astra", "muse-ember-1.1"]);
+
+    const promptResp = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "hello tunnel" }],
+    });
+    expect(promptResp.error).toBeUndefined();
+    expect(promptResp.result.stopReason).toBe("end_turn");
+
+    const updates = client.notifications.filter((n) => n.method === "session/update").map((n) => n.params.update);
+    const text = updates.filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content?.text ?? "").join("");
+    expect(text).toContain("hello ");
+    expect(updates.some((u) => u.sessionUpdate === "tool_call")).toBe(true);
+
+    const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses");
+    expect(posts).toHaveLength(1);
+    const body = posts[0].body!;
+    expect(body).not.toHaveProperty("instructions");
+    expect(body).not.toHaveProperty("tools");
+    expect(body.model).toBe("anthropic/claude-opus-5-5");
+    const envelope = body.constellation as Record<string, unknown>;
+    expect(envelope.mode).toBe("raw_tunnel");
+    expect(envelope.runtime).toBe("claude-code");
+    expect(envelope.handoff).toBe("fresh");
+    expect(body.input).toEqual([{ role: "user", content: "hello tunnel" }]);
+    expect(posts[0].headers["x-constellation-tunnel"]).toBe("claude-code");
+  }, TIMEOUT);
+
+  test("permission checkpoint round-trips deny as a checkpoint_answer on an empty input", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const appliance = startFakeAppliance([
+      tunnelSse([
+        ev("tool_start", { tool: { id: "t9", name: "Bash", kind: "shell", summary: "rm -rf build", parent_tool_id: null } }),
+        ev("permission_request", { permission: { id: "cp-1", tool_name: "Bash", summary: "rm -rf build", targets: ["build"] } }),
+        ev("checkpoint", { checkpoint: { id: "cp-1", kind: "permission" } }),
+      ]),
+      tunnelSse([
+        ev("text_delta", { delta: "understood, skipping that." }),
+        ev("completed", { binding_state: "live" }),
+      ]),
+    ]);
+    cleanupRouters.push(appliance.stop);
+    const { client, sessionId } = await startTunnelSession(appliance, homeDir, workDir);
+
+    const promptResp = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "clean the build dir" }],
+    });
+    expect(promptResp.error).toBeUndefined();
+    expect(promptResp.result.stopReason).toBe("end_turn");
+    expect(client.serverRequests.some((r) => r.method === "session/request_permission")).toBe(true);
+
+    const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses");
+    expect(posts).toHaveLength(2);
+    const answerEnv = posts[1].body!.constellation as any;
+    expect(answerEnv.checkpoint_answer.checkpoint_id).toBe("cp-1");
+    expect(answerEnv.checkpoint_answer.decision).toBe("deny");
+    expect(posts[1].body!.input).toEqual([]);
+  }, TIMEOUT);
+
+  test("refuses before any turn when the router does not advertise raw-tunnel-v1", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const appliance = startFakeAppliance([], { tunnelCapability: false });
+    cleanupRouters.push(appliance.stop);
+    const { client, sessionId } = await startTunnelSession(appliance, homeDir, workDir);
+
+    const promptResp = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "hello tunnel" }],
+    });
+    expect(promptResp.result.stopReason).toBe("refused");
+    const noticeText = client.notifications
+      .filter((n) => n.method === "session/update")
+      .map((n) => n.params.update)
+      .filter((u) => u.sessionUpdate === "user_message_chunk" || u.sessionUpdate === "agent_message_chunk" || JSON.stringify(u).includes("raw-tunnel-v1"))
+      .map((u) => JSON.stringify(u))
+      .join("\n");
+    expect(noticeText).toContain("raw-tunnel-v1");
+    expect(appliance.requests.filter((r) => r.path === "/api/v1/responses")).toHaveLength(0);
+  }, TIMEOUT);
+});

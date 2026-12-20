@@ -2210,27 +2210,44 @@ pub fn writeModelConfigOption(
     current: []const u8,
     catalog: ?[]const model_catalog.ModelCatalogEntry,
 ) !void {
-    try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current, w);
-    try w.writeAll(",\"options\":[");
+    // Downstream hook (cxn): in raw tunnel mode only the tunnel
+    // allowlist models are offered, and an alias default (e.g.
+    // constellation/auto) is replaced by the first offer.
+    const tunnel_mod = @import("../constellation/tunnel.zig");
+    const tunnel_selected = tunnel_mod.isTunnelSelected();
     const entries = catalog orelse &.{};
+    var effective_current = current;
+    if (tunnel_selected and tunnel_mod.lookupOffer(current) == null and entries.len > 0) {
+        for (entries) |entry| {
+            if (tunnel_mod.lookupOffer(entry.id) != null) {
+                effective_current = entry.id;
+                break;
+            }
+        }
+    }
+    try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try writeJsonStr(effective_current, w);
+    try w.writeAll(",\"options\":[");
     var wrote_current = false;
-    for (entries, 0..) |entry, i| {
+    var wrote_any = false;
+    for (entries) |entry| {
         const id = entry.id;
-        if (i > 0) try w.writeAll(",");
+        if (tunnel_selected and tunnel_mod.lookupOffer(id) == null) continue;
+        if (wrote_any) try w.writeAll(",");
+        wrote_any = true;
         try w.writeAll("{\"value\":");
         try writeJsonStr(id, w);
         try w.writeAll(",\"name\":");
         try writeJsonStr(id, w);
         try w.writeAll("}");
-        if (std.mem.eql(u8, id, current)) wrote_current = true;
+        if (std.mem.eql(u8, id, effective_current)) wrote_current = true;
     }
-    if (!wrote_current) {
-        if (entries.len > 0) try w.writeAll(",");
+    if (!wrote_current and !tunnel_selected) {
+        if (wrote_any) try w.writeAll(",");
         try w.writeAll("{\"value\":");
-        try writeJsonStr(current, w);
+        try writeJsonStr(effective_current, w);
         try w.writeAll(",\"name\":");
-        try writeJsonStr(current, w);
+        try writeJsonStr(effective_current, w);
         try w.writeAll("}");
     }
     try w.writeAll("]}");
