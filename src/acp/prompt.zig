@@ -3008,6 +3008,21 @@ fn handleTunnelPrompt(
         return .{ .rpc_error = .{ .code = ErrorCode.internal_error, .message = "Tunnel session state unavailable" } };
     };
     defer tunnel_state.deinit();
+    // A forked session, or one whose tunnel state is gone, still has its
+    // saved history, which the new native session is given.
+    if (tunnel_state.transcript.items.len == 0) {
+        for (session.session_rt.agent.history.items) |turn| switch (turn) {
+            .compacted_summary => |entry| tunnel_state.appendTranscript("summary", entry.summary),
+            .assistant => |entry| {
+                tunnel_state.appendTranscript("user", entry.user.text);
+                if (entry.assistant.len > 0) tunnel_state.appendTranscript("assistant", entry.assistant);
+            },
+            .interrupted => |entry| {
+                tunnel_state.appendTranscript("user", entry.user.text);
+                if (entry.assistant) |text| tunnel_state.appendTranscript("assistant", text);
+            },
+        };
+    }
 
     var bridge = TunnelAcpBridge{ .acp = ctx };
     const callbacks = constellation_tunnel.Callbacks{

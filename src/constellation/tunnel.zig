@@ -818,6 +818,11 @@ pub fn runTurn(
     defer alloc.free(history);
     const reseed: transport.Handoff = if (history.len > 0) .transcript else .fresh;
     state.appendTranscript("user", user_text);
+    // A failed turn keeps what the user already saw for a later handoff.
+    errdefer {
+        if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
+        state.save();
+    }
 
     const client_turn_id = newUuid(alloc) catch return error.OutOfMemory;
     defer alloc.free(client_turn_id);
@@ -866,7 +871,6 @@ pub fn runTurn(
             denyOpenCheckpoint(alloc, req, &runner, status);
             // The cancel can surface as any error on the closed socket.
             if (err == error.Cancelled or callbacks.cancel_flag.load(.seq_cst)) return cancelledOutcome(alloc, state);
-            state.save();
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.InvalidTunnelRequest) return error.InvalidTunnelRequest;
             if (err == error.MissingConstellationApiKey) return error.MissingConstellationApiKey;
@@ -900,14 +904,12 @@ pub fn runTurn(
             noticeFailure(alloc, callbacks, code, message);
             denyOpenCheckpoint(alloc, req, &runner, outcome.http_status);
             outcome.deinit(alloc);
-            state.save();
             return error.TunnelFailed;
         }
         outcome.deinit(alloc);
 
         if (!runner.saw_terminal) {
             callbacks.on_notice(callbacks.ctx, "Tunnel stream ended without a terminal event.") catch {};
-            state.save();
             return error.TunnelNoTerminal;
         }
 
@@ -933,7 +935,6 @@ pub fn runTurn(
             .checkpoint => {
                 const cp_id = runner.checkpoint_id orelse {
                     callbacks.on_notice(callbacks.ctx, "Tunnel checkpoint without an id.") catch {};
-                    state.save();
                     return error.TunnelFailed;
                 };
                 const cp_kind = runner.checkpoint_kind orelse "permission";
@@ -990,7 +991,6 @@ pub fn runTurn(
                 }
                 const message = runner.failed_message orelse "";
                 noticeFailure(alloc, callbacks, code, message);
-                state.save();
                 return error.TunnelFailed;
             },
             .none => unreachable,

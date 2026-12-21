@@ -522,6 +522,29 @@ describe("cxn raw tunnel mode", () => {
     expect(envelopes[2].tunnel_session_id).toBe(envelopes[0].tunnel_session_id);
   }, TIMEOUT);
 
+  test("a failed turn and a forked session keep the conversation for the handoff", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const failing = tunnelSse([ev("text_delta", { delta: "changed a.zig" }), ev("failed", { error: { code: "runtime_failed", message: "x" } })]);
+    const appliance = startFakeAppliance([failing, doneTurn, doneTurn]);
+    cleanupRouters.push(appliance.stop);
+    const first = await startTunnelSession(appliance, homeDir, workDir);
+    expect((await first.client.request("session/prompt", prompt(first.sessionId, "refactor"))).result.stopReason).toBe("refused");
+    expect((await first.client.request("session/prompt", prompt(first.sessionId, "go on"))).result.stopReason).toBe("end_turn");
+    await first.client.close();
+    const fork = Bun.spawnSync([CXN_BIN, "session", "fork", first.sessionId, "--json"], {
+      cwd: workDir, env: cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: appliance.baseUrl, CXN_API_KEY: "tunnel-test-key" }),
+    });
+    expect(fork.stderr.toString()).toBe("");
+    const forkedId = JSON.parse(fork.stdout.toString()).fork_id as string;
+    expect(forkedId).not.toBe(first.sessionId);
+    const second = await startTunnelSession(appliance, homeDir, workDir, forkedId);
+    expect((await second.client.request("session/prompt", prompt(forkedId, "in the fork"))).result.stopReason).toBe("end_turn");
+    const inputs = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body!.input as any[]);
+    const failed = "user: refactor\n\nassistant: changed a.zig\n\n";
+    expect(inputs[1][0].handoff_transcript).toBe(failed);
+    expect(inputs[2][0].handoff_transcript).toBe(failed + "user: go on\n\nassistant: done\n\n");
+  }, TIMEOUT);
+
   test("never offers a permission it cannot show whole", async () => {
     const orphan = tunnelSse([ev("checkpoint", { checkpoint: { id: "cp-1", kind: "permission" } })]);
     const { appliance, client, sessionId } = await session([

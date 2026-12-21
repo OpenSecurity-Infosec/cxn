@@ -1114,6 +1114,7 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
   `~/.fx/tunnel-sessions/`. Each turn's prompt and answer text is also
   saved in the normal session, so `session/load` works after a restart.
   Tool activity is not saved there.
+  A forked session hands that saved text to its new native session.
 - Live T3 wiring on the operator machine: three ACP-registry
   instances (`cxn-opus`, `cxn-astra`, `cxn-ember`) launching
   `~/.t3/bin/cxn-tunnel-*` with `iconUrl` set to the provider logo
