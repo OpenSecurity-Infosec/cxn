@@ -1253,11 +1253,15 @@ describe("cxn Constellation-exclusive harness", () => {
       },
     ];
     let modelsDelayMs = 0;
+    let onSyncStart: (() => void) | undefined;
 
     const router = startStubConstellationRouter({
       expectedAuth: "Bearer bg-sync-key",
       models: () => advertisedModels,
-      modelsDelayMs: () => modelsDelayMs,
+      modelsDelayMs: () => {
+        onSyncStart?.();
+        return modelsDelayMs;
+      },
       turns: [],
     });
     cleanupRouters.push(router.stop);
@@ -1342,6 +1346,8 @@ describe("cxn Constellation-exclusive harness", () => {
     expect(client2.stderr).toBe("");
 
     // Launch #3: disk cache now includes model-v2-added and still launches fast despite 450ms router delay.
+    const syncStarted = Promise.withResolvers<void>();
+    onSyncStart = syncStarted.resolve;
     const client3 = new AcpClient(workDir, env);
     cleanupClients.push(client3);
     const launch3Start = performance.now();
@@ -1363,7 +1369,8 @@ describe("cxn Constellation-exclusive harness", () => {
       { value: "medium", label: "Medium" },
       { value: "high", label: "High" },
     ]);
-    // Closing immediately while Launch #3's 450ms background sync is in flight must exit cleanly.
+    // Closing before the router receives the request can cancel the sync before it starts.
+    await syncStarted.promise;
     const closeStart = performance.now();
     expect(await client3.close()).toBe(0);
     expect(performance.now() - closeStart).toBeLessThan(300);
