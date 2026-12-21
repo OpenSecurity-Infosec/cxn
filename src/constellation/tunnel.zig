@@ -358,7 +358,7 @@ pub const SessionState = struct {
         std.json.Stringify.value(self.transcript.items, .{}, w) catch return;
         w.writeAll("}") catch return;
 
-        const dir_path = std.fs.path.dirname(self.state_path) orelse return;
+        const dir_path = std.Io.Dir.path.dirname(self.state_path) orelse return;
         _ = std.Io.Dir.cwd().createDirPathStatus(io, dir_path, std.Io.File.Permissions.fromMode(0o700)) catch return;
         var rand_bytes: [8]u8 = undefined;
         io.random(&rand_bytes);
@@ -958,6 +958,17 @@ pub fn runTurn(
         if (outcome.error_code) |code| rejected: {
             defer outcome.deinit(alloc);
             const message = outcome.error_message orelse "";
+            if (outcome.http_status == .bad_request and std.mem.eql(u8, code, "runtime_mismatch")) {
+                // An empty list needs no allocation and forces the next prompt
+                // to read the catalog again. Never replay a checkpoint answer.
+                try setOffers(&.{});
+                const notice = if (pending_answer == null)
+                    "The router rejected this runtime for the model. Send your message again to refresh the catalog."
+                else
+                    "The router rejected this runtime for the model. It did not accept your answer.";
+                callbacks.on_notice(callbacks.ctx, notice) catch return error.TunnelFailed;
+                return error.TunnelRefused;
+            }
             if (std.mem.eql(u8, code, "session_expired") and !reseeded and pending_answer == null) {
                 reseeded = true;
                 handoff = reseed;

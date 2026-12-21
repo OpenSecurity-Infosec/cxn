@@ -860,6 +860,7 @@ per R4.6 at render); `code` is the stable machine token.
 |---|---|---|---|
 | `capacity_exhausted` | 429 | yes | No room for another native session. `cxn` says so and the user may retry; it never retries on its own. |
 | `queue_timeout` | 503 | yes | The turn waited too long for capacity. Same handling as `capacity_exhausted`. |
+| `runtime_mismatch` | 400 | yes | The router rejected the requested runtime for this model. `cxn` reports the refusal and refreshes the catalog on the next prompt. It never resends the message or approval automatically. A pinned runtime stays pinned. |
 | `login_required` | 401 | no | No usable vendor login on the appliance (D3). `cxn` shows the router message and points to the web-app login flow; offers no credential prompt. |
 | `session_expired` | 409 | yes, once | Binding's native session is gone (restart/expiry). `cxn` retries once with `handoff: "transcript"` (section 7.3). |
 | `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. The body carries that checkpoint and its permission or question. `cxn` shows it again, answers it under the turn id it saved, lets that turn finish, then sends the new message. Without a saved turn id, or when the answer is rejected, it says the prompt was not approved and reseeds with `handoff: "transcript"`. |
@@ -1108,6 +1109,11 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
   catalog capability. A session on any other model is refused. `cxn`
   reads the catalog again first, because the router offers a model only
   while a seat can serve it.
+- After Stop, the next prompt uses the same `tunnel_session_id` and a
+  new `client_turn_id`. For a known binding, `cxn` requests `resume`
+  first. If the router returns `session_expired`, the transcript retry
+  keeps the new prompt's turn ID. Stopping at a permission or question
+  sends a denial.
 - Transport/runner: section 8.3 serializer (never instructions or
   tools), section 8.4 SSE reduction, permission checkpoint via ACP
   `session/request_permission`, question checkpoint via direct

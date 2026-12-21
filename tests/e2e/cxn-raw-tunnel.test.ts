@@ -586,6 +586,42 @@ describe("cxn raw tunnel mode", () => {
     expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
   }, TIMEOUT);
 
+  test("follows a model that moved to another runtime", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const options = { models: [{ id: "model-1", object: "model", runtime: "claude-code", tunnel: true }] };
+    const appliance = startFakeAppliance([errorTurn(400, "runtime_mismatch"), doneTurn], options);
+    cleanupRouters.push(appliance.stop);
+    const client = new AcpClient(workDir, cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: appliance.baseUrl, CXN_API_KEY: "tunnel-test-key", CXN_TUNNEL: "auto", FX_MODEL: "model-1" }));
+    cleanupClients.push(client);
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const { sessionId } = (await client.request("session/new", { cwd: workDir, mcpServers: [] })).result;
+    options.models = [{ id: "model-1", object: "model", runtime: "codex", tunnel: true }];
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("refused");
+    expect(JSON.stringify(client.notifications)).toContain("Send your message again to refresh the catalog.");
+    expect(appliance.requests.filter((r) => r.path.endsWith("/responses"))).toHaveLength(1);
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
+    const turns = appliance.requests.filter((r) => r.path.endsWith("/responses"));
+    expect(turns.map((r) => [r.headers["x-constellation-tunnel"], (r.body!.constellation as any).runtime]))
+      .toEqual([["claude-code", "claude-code"], ["codex", "codex"]]);
+    expect(client.stderr).toBe("");
+  }, TIMEOUT);
+
+  test("does not replay an approval or change a pinned runtime after a mismatch", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const options = { models: [TUNNEL_MODELS[0]] };
+    const appliance = startFakeAppliance([permissionTurn(), errorTurn(400, "runtime_mismatch")], options);
+    cleanupRouters.push(appliance.stop);
+    const { client, sessionId } = await startTunnelSession(appliance, homeDir, workDir);
+    client.onServerRequest = () => {
+      options.models = [{ ...TUNNEL_MODELS[0], runtime: "codex" }];
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    };
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("refused");
+    expect(JSON.stringify(client.notifications)).toContain("It did not accept your answer.");
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("refused");
+    expect(answers(appliance).map((answer) => answer?.decision)).toEqual([undefined, "allow"]);
+  }, TIMEOUT);
+
   test("tells a new native session what the re-shown turn did", async () => {
     const outstanding = () => new Response(JSON.stringify({ error: {
       code: "checkpoint_outstanding", message: "x", checkpoint: { id: "cp-1", kind: "permission" }, permission: { id: "cp-1", tool_name: "Bash", summary: "ls", targets: [] },
@@ -642,6 +678,9 @@ describe("cxn raw tunnel mode", () => {
     expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
     const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body as any);
     expect(posts.map((b) => b.constellation.handoff)).toEqual(["fresh", "resume", "transcript"]);
+    expect(posts[1].constellation.tunnel_session_id).toBe(posts[0].constellation.tunnel_session_id);
+    expect(posts[1].constellation.client_turn_id).not.toBe(posts[0].constellation.client_turn_id);
+    expect(posts[2].constellation.client_turn_id).toBe(posts[1].constellation.client_turn_id);
     expect(posts[2].input[0].handoff_transcript).toBe("user: long job\n\nassistant: partial\n\n");
   }, TIMEOUT);
 
