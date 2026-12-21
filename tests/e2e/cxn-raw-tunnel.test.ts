@@ -26,7 +26,7 @@ function ev(kind: string, data: Record<string, unknown>): Record<string, unknown
 }
 
 const TUNNEL_MODELS = [
-  { id: "anthropic/claude-opus-5-5", object: "model", owned_by: "claude", runtime: "claude-code", tunnel: true, image_input: "native" },
+  { id: "anthropic/claude-opus-5-6", object: "model", owned_by: "claude", runtime: "claude-code", tunnel: true, image_input: "native" },
   { id: "gpt-6.3-astra", object: "model", owned_by: "muse", runtime: "muse-code", tunnel: true, image_input: "text_only" },
   { id: "muse-ember-1.1", object: "model", owned_by: "muse", runtime: "muse-code", tunnel: true, image_input: "native" },
   { id: "constellation/auto", object: "model", owned_by: "constellation" },
@@ -200,7 +200,7 @@ async function startTunnelSession(appliance: ReturnType<typeof startFakeApplianc
   const setModel = await client.request("session/set_config_option", {
     sessionId,
     configId: "model",
-    value: "anthropic/claude-opus-5-5",
+    value: "anthropic/claude-opus-5-6",
   });
   expect(setModel.error).toBeUndefined();
   return { client, sessionId, newResp };
@@ -225,7 +225,7 @@ describe("cxn raw tunnel mode", () => {
     const { client, sessionId, newResp } = await startTunnelSession(appliance, homeDir, workDir);
 
     const modelOpt = newResp.result.configOptions.find((opt: any) => opt.id === "model");
-    expect(modelOpt.options.map((o: any) => o.value)).toEqual(["anthropic/claude-opus-5-5", "gpt-6.3-astra", "muse-ember-1.1"]);
+    expect(modelOpt.options.map((o: any) => o.value)).toEqual(["anthropic/claude-opus-5-6", "gpt-6.3-astra", "muse-ember-1.1"]);
 
     const promptResp = await client.request("session/prompt", {
       sessionId,
@@ -244,7 +244,7 @@ describe("cxn raw tunnel mode", () => {
     const body = posts[0].body!;
     expect(body).not.toHaveProperty("instructions");
     expect(body).not.toHaveProperty("tools");
-    expect(body.model).toBe("anthropic/claude-opus-5-5");
+    expect(body.model).toBe("anthropic/claude-opus-5-6");
     const envelope = body.constellation as Record<string, unknown>;
     expect(envelope.mode).toBe("raw_tunnel");
     expect(envelope.runtime).toBe("claude-code");
@@ -304,5 +304,31 @@ describe("cxn raw tunnel mode", () => {
       .join("\n");
     expect(noticeText).toContain("raw-tunnel-v1");
     expect(appliance.requests.filter((r) => r.path === "/api/v1/responses")).toHaveLength(0);
+  }, TIMEOUT);
+
+  test("refuses instead of running the harness loop when the session model is not a tunnel model", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const appliance = startFakeAppliance([]);
+    cleanupRouters.push(appliance.stop);
+    const client = new AcpClient(
+      workDir,
+      cleanEnv({
+        HOME: homeDir,
+        CXN_ROUTER_URL: appliance.baseUrl,
+        CXN_API_KEY: "tunnel-test-key",
+        CXN_TUNNEL: "claude-code",
+        FX_MODEL: "anthropic/claude-opus-5-5",
+      }),
+    );
+    cleanupClients.push(client);
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+    const promptResp = await client.request("session/prompt", {
+      sessionId: newResp.result.sessionId,
+      prompt: [{ type: "text", text: "hello tunnel" }],
+    });
+    expect(promptResp.result.stopReason).toBe("refused");
+    expect(JSON.stringify(client.notifications)).toContain("not available through the selected tunnel runtime");
+    expect(appliance.requests.filter((r) => r.method === "POST")).toHaveLength(0);
   }, TIMEOUT);
 });

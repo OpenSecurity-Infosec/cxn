@@ -467,7 +467,7 @@ pub fn streamTurn(
 test "buildTurnBody never serializes instructions or tools" {
     const alloc = std.testing.allocator;
     const body = try buildTurnBody(alloc, .{
-        .model = "anthropic/claude-opus-5-5",
+        .model = "anthropic/claude-opus-5-6",
         .runtime_id = "claude-code",
         .tunnel_session_id = "ts-1",
         .client_turn_id = "ct-1",
@@ -483,7 +483,7 @@ test "buildTurnBody never serializes instructions or tools" {
 test "buildTurnBody checkpoint answer has empty input" {
     const alloc = std.testing.allocator;
     const body = try buildTurnBody(alloc, .{
-        .model = "anthropic/claude-opus-5-5",
+        .model = "anthropic/claude-opus-5-6",
         .runtime_id = "claude-code",
         .tunnel_session_id = "ts-1",
         .client_turn_id = "ct-1",

@@ -1272,6 +1272,12 @@ pub fn handlePrompt(
     if (constellation_tunnel.activeOfferForModel(session.model)) |offer| {
         return handleTunnelPrompt(&ctx, session, offer, prompt_input);
     }
+    // A tunnel process never falls back to the harness loop, for example
+    // when a saved session still names a model that left the allowlist.
+    if (constellation_tunnel.isTunnelSelected()) {
+        ctx.sendNotice("Tunnel mode refused: this session's model is not available through the selected tunnel runtime. Choose a listed tunnel model or start a new session.") catch {};
+        return .{ .stop_reason = .refused };
+    }
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {

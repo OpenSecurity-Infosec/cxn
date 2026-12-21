@@ -1110,7 +1110,7 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
 `tests/e2e/cxn-raw-tunnel.test.ts`):
 
 - Selection: `--tunnel <runtime>` / `CXN_TUNNEL` / `FX_MODEL` pinning;
-  three-model allowlist (`anthropic/claude-opus-5-5` →
+  three-model allowlist (`anthropic/claude-opus-5-6` →
   `claude-code`; `gpt-6.3-astra`, `muse-ember-1.1` → `muse-code`).
 - Gate: loopback-or-declared-appliance locality plus the
   `raw-tunnel-v1` catalog capability, with the section 4.1a refusal

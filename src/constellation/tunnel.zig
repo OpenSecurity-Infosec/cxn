@@ -51,14 +51,14 @@ pub const Offer = struct {
 /// V1 tunnel allowlist: exactly the three models the operator asked
 /// for. Model ids are router catalog ids (normalized form).
 pub const offers = [_]Offer{
-    .{ .model = "anthropic/claude-opus-5-5", .runtime_kind = .claude_code, .provider_label = "Anthropic" },
+    .{ .model = "anthropic/claude-opus-5-6", .runtime_kind = .claude_code, .provider_label = "Anthropic" },
     .{ .model = "gpt-6.3-astra", .runtime_kind = .muse_code, .provider_label = "Muse" },
     .{ .model = "muse-ember-1.1", .runtime_kind = .muse_code, .provider_label = "Muse" },
 };
 
 pub fn normalizeTunnelModel(raw: []const u8) []const u8 {
     const trimmed = runtime.normalizeRequestedModel(raw);
-    if (std.ascii.eqlIgnoreCase(trimmed, "claude-opus-5-5")) return "anthropic/claude-opus-5-5";
+    if (std.ascii.eqlIgnoreCase(trimmed, "claude-opus-5-6")) return "anthropic/claude-opus-5-6";
     return trimmed;
 }
 
@@ -789,9 +789,9 @@ pub fn runTurn(
 }
 
 test "tunnel allowlist maps the three v1 models" {
-    const opus = lookupOffer("claude-opus-5-5").?;
+    const opus = lookupOffer("claude-opus-5-6").?;
     try std.testing.expectEqual(RuntimeKind.claude_code, opus.runtime_kind);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-5-5", opus.model);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5-6", opus.model);
     try std.testing.expectEqual(RuntimeKind.muse_code, lookupOffer("gpt-6.3-astra").?.runtime_kind);
     try std.testing.expectEqual(RuntimeKind.muse_code, lookupOffer("muse-ember-1.1").?.runtime_kind);
     try std.testing.expect(lookupOffer("gpt-5.5") == null);
