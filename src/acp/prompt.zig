@@ -2856,7 +2856,7 @@ const TunnelAcpBridge = struct {
         try self.acp.sendUpdate(out.writer.buffered());
     }
 
-    fn requestPermission(raw: *anyopaque, alloc: Allocator, tool_name: []const u8, summary: []const u8) anyerror!bool {
+    fn requestPermission(raw: *anyopaque, alloc: Allocator, tool_name: []const u8, summary: []const u8, targets: []const []const u8) anyerror!bool {
         const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
         const state = self.acp.state;
         const request_id = server.beginPermissionRequest(state) orelse return false;
@@ -2864,7 +2864,15 @@ const TunnelAcpBridge = struct {
             server.cancelPermissionRequest(state, request_id);
             _ = server.awaitPermissionDecision(state, request_id);
         }
+        if (state.active_session) |*session| {
+            // A cancel that came before this request was registered.
+            if (session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        }
         self.permission_counter += 1;
+        const details = try constellation_tunnel.permissionDetails(alloc, tool_name, summary, targets);
+        defer alloc.free(details);
+        const title = try constellation_tunnel.visibleText(alloc, if (summary.len > 0) summary else tool_name, 64 * 1024, .one_line);
+        defer alloc.free(title);
         var params: std.Io.Writer.Allocating = .init(alloc);
         defer params.deinit();
         try params.writer.writeAll("{\"sessionId\":");
@@ -2876,11 +2884,11 @@ const TunnelAcpBridge = struct {
         try params.writer.writeAll(",\"name\":");
         try jsonrpc.writeJsonStr(tool_name, &params.writer);
         try params.writer.writeAll(",\"title\":");
-        try jsonrpc.writeJsonStr(if (summary.len > 0) summary else tool_name, &params.writer);
-        try params.writer.writeAll(",\"kind\":\"other\",\"status\":\"pending\",\"rawInput\":{\"tool\":");
-        try jsonrpc.writeJsonStr(tool_name, &params.writer);
-        try params.writer.writeAll(",\"summary\":");
-        try jsonrpc.writeJsonStr(summary, &params.writer);
+        try jsonrpc.writeJsonStr(title, &params.writer);
+        try params.writer.writeAll(",\"kind\":\"other\",\"status\":\"pending\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+        try jsonrpc.writeJsonStr(details, &params.writer);
+        try params.writer.writeAll("}}],\"rawInput\":{\"request\":");
+        try jsonrpc.writeJsonStr(details, &params.writer);
         try params.writer.writeAll("}},\"options\":[");
         try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
         try params.writer.writeByte(',');
@@ -2896,16 +2904,16 @@ const TunnelAcpBridge = struct {
         return !decision.isDenied();
     }
 
-    fn requestQuestion(raw: *anyopaque, alloc: Allocator, prompt: []const u8) anyerror![]u8 {
+    /// Asks through form elicitation. Anything but an accepted, valid answer
+    /// declines the question.
+    fn requestQuestion(raw: *anyopaque, alloc: Allocator, prompt: []const u8, options: ?[]const constellation_tunnel.QuestionOption) anyerror!constellation_tunnel.QuestionAnswer {
         const self: *TunnelAcpBridge = @ptrCast(@alignCast(raw));
         const state = self.acp.state;
         if (!state.client_elicitation.form) {
-            try self.acp.sendNotice("The runtime asked a question, but this client cannot answer questions. Sending an empty answer.");
-            return alloc.dupe(u8, "");
+            try self.acp.sendNotice("The runtime asked a question, but this client cannot answer questions, so it was declined.");
+            return .declined;
         }
-        const outbound_id = (server.beginOutboundRequest(state, .elicitation) catch null) orelse {
-            return alloc.dupe(u8, "");
-        };
+        const outbound_id = (try server.beginOutboundRequest(state, .elicitation)) orelse return .declined;
         var awaiting = true;
         errdefer if (awaiting) {
             server.cancelOutboundRequest(state, outbound_id);
@@ -2914,33 +2922,61 @@ const TunnelAcpBridge = struct {
                 response.deinit(state.alloc);
             }
         };
-        var params: std.Io.Writer.Allocating = .init(alloc);
-        defer params.deinit();
-        try params.writer.writeAll("{\"sessionId\":");
-        try jsonrpc.writeJsonStr(self.acp.session_id, &params.writer);
-        try params.writer.writeAll(",\"mode\":\"form\",\"message\":");
-        try jsonrpc.writeJsonStr(prompt, &params.writer);
-        try params.writer.writeAll(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\",\"title\":\"Answer\"}},\"required\":[\"answer\"]}}");
-        try state.writer.writeRequest(
-            alloc,
-            .{ .integer = @intCast(outbound_id) },
-            "elicitation/create",
-            params.writer.buffered(),
-        );
+        if (state.active_session) |*session| {
+            // A cancel that came before this request was registered.
+            if (session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        }
+        const params = try questionParams(alloc, self.acp.session_id, prompt, options);
+        defer alloc.free(params);
+        try state.writer.writeRequest(alloc, .{ .integer = @intCast(outbound_id) }, "elicitation/create", params);
         const maybe_response = server.awaitOutboundResponse(state, outbound_id, .elicitation);
         awaiting = false;
-        var response = maybe_response orelse return alloc.dupe(u8, "");
+        var response = maybe_response orelse return .declined;
         defer response.deinit(state.alloc);
-        if (response.cancelled or response.error_json != null) return alloc.dupe(u8, "");
-        const result_json = response.result_json orelse return alloc.dupe(u8, "");
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, result_json, .{}) catch return alloc.dupe(u8, "");
+        if (response.cancelled or response.error_json != null) return .declined;
+        return parseQuestionAnswer(alloc, response.result_json orelse return .declined, options);
+    }
+
+    fn questionParams(alloc: Allocator, session_id: []const u8, prompt: []const u8, options: ?[]const constellation_tunnel.QuestionOption) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("{\"sessionId\":");
+        try jsonrpc.writeJsonStr(session_id, w);
+        try w.writeAll(",\"mode\":\"form\",\"message\":");
+        try jsonrpc.writeJsonStr(prompt, w);
+        try w.writeAll(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\",\"title\":\"Answer\"");
+        if (options) |list| {
+            try w.writeAll(",\"oneOf\":[");
+            for (list, 0..) |option, index| {
+                if (index > 0) try w.writeByte(',');
+                try w.writeAll("{\"const\":");
+                try jsonrpc.writeJsonStr(option.id, w);
+                try w.writeAll(",\"title\":");
+                try jsonrpc.writeJsonStr(option.label, w);
+                try w.writeByte('}');
+            }
+            try w.writeByte(']');
+        }
+        try w.writeAll("}},\"required\":[\"answer\"]}}");
+        return out.toOwnedSlice();
+    }
+
+    fn parseQuestionAnswer(alloc: Allocator, result_json: []const u8, options: ?[]const constellation_tunnel.QuestionOption) !constellation_tunnel.QuestionAnswer {
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, result_json, .{}) catch return .declined;
         defer parsed.deinit();
-        if (parsed.value != .object) return alloc.dupe(u8, "");
-        const content = parsed.value.object.get("content") orelse return alloc.dupe(u8, "");
-        if (content != .object) return alloc.dupe(u8, "");
-        const answer = content.object.get("answer") orelse return alloc.dupe(u8, "");
-        if (answer != .string) return alloc.dupe(u8, "");
-        return alloc.dupe(u8, answer.string);
+        if (parsed.value != .object) return .declined;
+        const action = parsed.value.object.get("action") orelse return .declined;
+        if (action != .string or !std.mem.eql(u8, action.string, "accept")) return .declined;
+        const content = parsed.value.object.get("content") orelse return .declined;
+        if (content != .object) return .declined;
+        const answer = content.object.get("answer") orelse return .declined;
+        if (answer != .string) return .declined;
+        const list = options orelse return .{ .text = try alloc.dupe(u8, answer.string) };
+        for (list) |option| {
+            if (std.mem.eql(u8, option.id, answer.string)) return .{ .selected = try alloc.dupe(u8, option.id) };
+        }
+        return .declined;
     }
 };
 

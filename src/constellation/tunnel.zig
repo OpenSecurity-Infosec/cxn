@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../core/shared/io.zig");
+const display_width = @import("../core/shared/display_width.zig");
 const runtime = @import("runtime.zig");
 const transport = @import("tunnel_transport.zig");
 
@@ -116,22 +117,6 @@ pub fn routerSupportsTunnel() bool {
     return router_supports_tunnel.load(.seq_cst);
 }
 
-fn baseUrlHost(base_url: []const u8) []const u8 {
-    const normalized = runtime.normalizeBaseUrl(base_url);
-    var rest = normalized;
-    if (std.mem.startsWith(u8, rest, "https://")) {
-        rest = rest["https://".len..];
-    } else if (std.mem.startsWith(u8, rest, "http://")) {
-        rest = rest["http://".len..];
-    }
-    if (std.mem.findScalar(u8, rest, '/')) |slash| rest = rest[0..slash];
-    if (std.mem.startsWith(u8, rest, "[")) {
-        if (std.mem.findScalar(u8, rest, ']')) |end| return rest[0 .. end + 1];
-    }
-    if (std.mem.findScalar(u8, rest, ':')) |colon| return rest[0..colon];
-    return rest;
-}
-
 fn isLoopbackHost(host: []const u8) bool {
     return std.ascii.eqlIgnoreCase(host, "localhost") or
         std.mem.eql(u8, host, "127.0.0.1") or
@@ -139,39 +124,90 @@ fn isLoopbackHost(host: []const u8) bool {
         std.mem.eql(u8, host, "::1");
 }
 
-fn isSharedHost(host: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(host, "infer.cxn.sh") or
-        std.ascii.eqlIgnoreCase(host, "router.cxn.sh");
+/// A tunnel turn goes to any router over HTTPS. Plain HTTP is only for a
+/// router on this machine.
+pub fn isAllowedBaseUrl(base_url: []const u8) bool {
+    const uri = std.Uri.parse(runtime.normalizeBaseUrl(base_url)) catch return false;
+    if (uri.user != null or uri.password != null) return false;
+    const host = switch (uri.host orelse return false) {
+        .raw, .percent_encoded => |value| value,
+    };
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    return std.ascii.eqlIgnoreCase(uri.scheme, "http") and isLoopbackHost(host);
 }
 
-/// Co-location check 2 (section 4.1a): loopback, or exactly the
-/// declared appliance host. Shared hosts never pass.
-pub fn isLocalBaseUrl(base_url: []const u8) bool {
-    const host = baseUrlHost(base_url);
-    if (host.len == 0 or isSharedHost(host)) return false;
-    if (isLoopbackHost(host)) return true;
-    const declared = io_mod.getenv("CXN_TUNNEL_APPLIANCE") orelse return false;
-    const normalized = runtime.normalizeBaseUrl(declared);
-    return std.ascii.eqlIgnoreCase(host, baseUrlHost(normalized)) or
-        std.ascii.eqlIgnoreCase(normalized, host);
-}
-
-/// Returns a refusal message when tunnel mode must not start, else
-/// null. Check 1 (router capability) is only decidable after a
-/// catalog fetch; before that it refuses with the same guidance so
-/// tunnel mode never starts blind.
+/// Returns a refusal message when tunnel mode must not start, else null.
+/// The router capability is only known after a catalog fetch; before that
+/// this refuses with the same guidance, so tunnel mode never starts blind.
 pub fn gateRefusal(alloc: Allocator) !?[]u8 {
     if (!isTunnelSelected()) return null;
-    const base = runtime.resolveBaseUrl();
-    if (!isLocalBaseUrl(base)) {
-        const message = try alloc.print("Refusing tunnel mode: '{s}' is not a local appliance. Point CXN_ROUTER_URL at a self-hosted appliance on this machine or declare it with CXN_TUNNEL_APPLIANCE.", .{baseUrlHost(base)});
-        return message;
+    if (!isAllowedBaseUrl(runtime.resolveBaseUrl())) {
+        return try alloc.dupe(u8, "Tunnel mode needs an https:// router URL. Plain http:// is allowed only for a router on this machine. Check CXN_ROUTER_URL.");
     }
     if (!routerSupportsTunnel()) {
-        const message = try alloc.dupe(u8, "Tunnel mode needs a self-hosted Constellation appliance with vendor runtimes. This router does not advertise raw-tunnel-v1.");
-        return message;
+        return try alloc.dupe(u8, "This router does not offer native runtimes yet (it does not advertise raw-tunnel-v1), so tunnel mode cannot start.");
     }
     return null;
+}
+
+/// Renders untrusted text so nothing in it is invisible: control characters
+/// become control pictures, and invisible or reordering characters become
+/// `<U+XXXX>`. Text past `max_bytes` is dropped and the cut is stated.
+pub fn visibleText(alloc: Allocator, text: []const u8, max_bytes: usize, lines: enum { one_line, multi_line }) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    var i: usize = 0;
+    while (i < text.len) {
+        const want = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const decoded: ?u21 = display_width.decodeUtf8Sequence(text[i..@min(text.len, i + want)]) catch null;
+        const len: usize = if (decoded != null) want else 1;
+        if (i + len > max_bytes) {
+            try w.print(" [truncated: {d} more bytes not shown]", .{text.len - i});
+            break;
+        }
+        if (decoded) |d| {
+            switch (d) {
+                '\n' => try w.writeAll(if (lines == .multi_line) "\u{240a}\n" else "\u{240a}"),
+                0...9, 11...31 => |c| try w.print("{u}", .{@as(u21, 0x2400) + c}),
+                0x7f => try w.writeAll("\u{2421}"),
+                0x80...0x9f, 0xad, 0x61c, 0x180e, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb, 0xe0000...0xe007f => |c| try w.print("<U+{X:0>4}>", .{c}),
+                else => try w.writeAll(text[i..][0..len]),
+            }
+        } else {
+            try w.print("<0x{X:0>2}>", .{text[i]});
+        }
+        i += len;
+    }
+    return out.toOwnedSlice();
+}
+
+const max_permission_summary_bytes: usize = 64 * 1024;
+const max_permission_target_bytes: usize = 8 * 1024;
+const max_permission_targets: usize = 200;
+
+/// Everything the user approves: the tool, the whole summary, and every
+/// target, with any cut stated.
+pub fn permissionDetails(alloc: Allocator, tool_name: []const u8, summary: []const u8, targets: []const []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const name = try visibleText(alloc, tool_name, 1024, .one_line);
+    defer alloc.free(name);
+    const body = try visibleText(alloc, summary, max_permission_summary_bytes, .multi_line);
+    defer alloc.free(body);
+    try w.print("{s}\n{s}", .{ name, body });
+    if (targets.len > 0) try w.writeAll("\n\nTargets:");
+    for (targets[0..@min(targets.len, max_permission_targets)]) |target| {
+        const shown = try visibleText(alloc, target, max_permission_target_bytes, .one_line);
+        defer alloc.free(shown);
+        try w.print("\n- {s}", .{shown});
+    }
+    if (targets.len > max_permission_targets) {
+        try w.print("\n[truncated: {d} more targets not shown]", .{targets.len - max_permission_targets});
+    }
+    return out.toOwnedSlice();
 }
 
 pub const Binding = struct {
@@ -381,6 +417,22 @@ pub fn newUuid(alloc: Allocator) ![]u8 {
     });
 }
 
+pub const QuestionOption = struct { id: []u8, label: []u8 };
+
+pub const QuestionAnswer = union(enum) {
+    text: []u8,
+    /// One option id.
+    selected: []u8,
+    declined,
+
+    pub fn deinit(self: QuestionAnswer, alloc: Allocator) void {
+        switch (self) {
+            .text, .selected => |value| alloc.free(value),
+            .declined => {},
+        }
+    }
+};
+
 pub const Callbacks = struct {
     ctx: *anyopaque,
     on_text: *const fn (*anyopaque, []const u8) anyerror!void,
@@ -389,11 +441,10 @@ pub const Callbacks = struct {
     on_tool_start: *const fn (*anyopaque, id: []const u8, name: []const u8, kind: []const u8, summary: []const u8) anyerror!void,
     on_tool_output: *const fn (*anyopaque, id: []const u8, delta: []const u8, is_stderr: bool) anyerror!void,
     on_tool_end: *const fn (*anyopaque, id: []const u8, status: []const u8, summary: []const u8) anyerror!void,
-    /// Returns true to allow. Targets are newline-joined summaries.
-    request_permission: *const fn (*anyopaque, Allocator, tool_name: []const u8, summary: []const u8) anyerror!bool,
-    /// Returns an owned answer (free text or a selected option id).
-    /// Caller (runner) frees it with the passed allocator.
-    request_question: *const fn (*anyopaque, Allocator, prompt: []const u8) anyerror![]u8,
+    /// Returns true to allow.
+    request_permission: *const fn (*anyopaque, Allocator, tool_name: []const u8, summary: []const u8, targets: []const []const u8) anyerror!bool,
+    /// `options` is null for a free-text question. The caller owns the answer.
+    request_question: *const fn (*anyopaque, Allocator, prompt: []const u8, options: ?[]const QuestionOption) anyerror!QuestionAnswer,
     cancel_flag: *std.atomic.Value(bool),
 };
 
@@ -422,19 +473,23 @@ const Runner = struct {
     checkpoint_kind: ?[]u8 = null,
     pending_permission_tool: ?[]u8 = null,
     pending_permission_summary: ?[]u8 = null,
+    pending_permission_targets: std.ArrayList([]u8) = .empty,
     pending_question_prompt: ?[]u8 = null,
+    pending_question_options: ?std.ArrayList(QuestionOption) = null,
+    /// Tool and subagent ids shown so far, and whether each has ended. A
+    /// subagent arrives as both a tool and a subagent under one id.
+    shown: std.StringHashMapUnmanaged(bool) = .empty,
     runtime_session_id: ?[]u8 = null,
     binding_state: []const u8 = "live",
     failed_code: ?[]u8 = null,
     failed_message: ?[]u8 = null,
     usage_input: ?u64 = null,
     usage_output: ?u64 = null,
-    // Owned across round-trips: the checkpoint answer must stay
-    // alive until the next request is built (resetStream would
-    // otherwise free the borrowed checkpoint id mid-loop).
+    // Owned across round-trips: the answer must stay alive until the next
+    // request is built, and resetStream frees the checkpoint id first.
     answer_id: ?[]u8 = null,
-    answer_text: ?[]u8 = null,
-    answer_decision: ?[]const u8 = null,
+    answer: QuestionAnswer = .declined,
+    answer_selected: [1][]const u8 = undefined,
 
     fn resetStream(self: *Runner) void {
         self.saw_terminal = false;
@@ -449,6 +504,10 @@ const Runner = struct {
         self.pending_permission_summary = null;
         if (self.pending_question_prompt) |v| self.alloc.free(v);
         self.pending_question_prompt = null;
+        for (self.pending_permission_targets.items) |v| self.alloc.free(v);
+        self.pending_permission_targets.clearAndFree(self.alloc);
+        if (self.pending_question_options) |*options| freeOptions(self.alloc, options);
+        self.pending_question_options = null;
         if (self.failed_code) |v| self.alloc.free(v);
         self.failed_code = null;
         if (self.failed_message) |v| self.alloc.free(v);
@@ -461,8 +520,84 @@ const Runner = struct {
         self.runtime_session_id = null;
         if (self.answer_id) |v| self.alloc.free(v);
         self.answer_id = null;
-        if (self.answer_text) |v| self.alloc.free(v);
-        self.answer_text = null;
+        self.answer.deinit(self.alloc);
+        self.answer = .declined;
+        var ids = self.shown.keyIterator();
+        while (ids.next()) |id| self.alloc.free(id.*);
+        self.shown.deinit(self.alloc);
+    }
+
+    fn freeOptions(alloc: Allocator, options: *std.ArrayList(QuestionOption)) void {
+        for (options.items) |option| {
+            alloc.free(option.id);
+            alloc.free(option.label);
+        }
+        options.deinit(alloc);
+    }
+
+    /// Replaces an owned field, freeing what it held.
+    fn setOwned(self: *Runner, field: *?[]u8, text: ?[]const u8) void {
+        if (field.*) |old| self.alloc.free(old);
+        field.* = self.dupeOrNull(text);
+    }
+
+    /// True the first time an id starts.
+    fn firstStart(self: *Runner, id: []const u8) !bool {
+        if (id.len == 0) return true;
+        if (self.shown.contains(id)) return false;
+        const key = try self.alloc.dupe(u8, id);
+        errdefer self.alloc.free(key);
+        try self.shown.put(self.alloc, key, false);
+        return true;
+    }
+
+    /// True the first time an id ends.
+    fn firstEnd(self: *Runner, id: []const u8) bool {
+        const ended = self.shown.getPtr(id) orelse return true;
+        if (ended.*) return false;
+        ended.* = true;
+        return true;
+    }
+
+    fn storeOptions(self: *Runner, values: ?[]const std.json.Value) !void {
+        if (self.pending_question_options) |*old| freeOptions(self.alloc, old);
+        self.pending_question_options = null;
+        var options: std.ArrayList(QuestionOption) = .empty;
+        errdefer freeOptions(self.alloc, &options);
+        for (values orelse return) |value| {
+            if (value != .object) continue;
+            const id = value.object.get("id") orelse continue;
+            if (id != .string) continue;
+            const label = value.object.get("label") orelse id;
+            try options.ensureUnusedCapacity(self.alloc, 1);
+            const owned_id = try self.alloc.dupe(u8, id.string);
+            errdefer self.alloc.free(owned_id);
+            const owned_label = try self.alloc.dupe(u8, if (label == .string) label.string else id.string);
+            options.appendAssumeCapacity(.{ .id = owned_id, .label = owned_label });
+        }
+        // An empty list offers nothing to pick, so it takes free text.
+        if (options.items.len > 0) self.pending_question_options = options;
+    }
+
+    /// The outstanding checkpoint answered from `answer` or `decision`.
+    fn checkpointAnswer(self: *Runner, id: []const u8, question: bool, decision: ?[]const u8) !transport.CheckpointAnswer {
+        const owned_id = try self.alloc.dupe(u8, id);
+        if (self.answer_id) |old| self.alloc.free(old);
+        self.answer_id = owned_id;
+        var out: transport.CheckpointAnswer = .{ .checkpoint_id = owned_id, .kind = if (question) .question else .permission };
+        if (decision) |value| {
+            out.decision = value;
+            return out;
+        }
+        switch (self.answer) {
+            .text => |text| out.answer = text,
+            .selected => |option| {
+                self.answer_selected = .{option};
+                out.selected = &self.answer_selected;
+            },
+            .declined => out.decision = "deny",
+        }
+        return out;
     }
 
     fn dupeOrNull(self: *Runner, text: ?[]const u8) ?[]u8 {
@@ -474,39 +609,45 @@ const Runner = struct {
         const self: *Runner = @ptrCast(@alignCast(raw));
         const cb = self.callbacks;
         if (ev.runtime_session_id) |rsid| {
-            if (self.runtime_session_id) |old| self.alloc.free(old);
-            self.runtime_session_id = self.dupeOrNull(rsid);
+            self.setOwned(&self.runtime_session_id, rsid);
         }
         const name = ev.name;
         if (std.mem.eql(u8, name, "constellation.completed")) {
             self.saw_terminal = true;
             self.terminal_kind = .completed;
-            if (ev.binding_state) |bs| self.binding_state = bs;
+            // The event's strings are freed after this call.
+            if (ev.binding_state) |bs| self.binding_state = if (std.mem.eql(u8, bs, "live")) "live" else if (std.mem.eql(u8, bs, "completed")) "completed" else "unknown";
             return;
         }
         if (std.mem.eql(u8, name, "constellation.failed")) {
             self.saw_terminal = true;
             self.terminal_kind = .failed;
-            self.failed_code = self.dupeOrNull(ev.error_code);
-            self.failed_message = self.dupeOrNull(ev.error_message);
+            self.setOwned(&self.failed_code, ev.error_code);
+            self.setOwned(&self.failed_message, ev.error_message);
             return;
         }
         if (std.mem.eql(u8, name, "constellation.checkpoint")) {
             self.saw_terminal = true;
             self.terminal_kind = .checkpoint;
-            self.checkpoint_id = self.dupeOrNull(ev.checkpoint_id);
-            self.checkpoint_kind = self.dupeOrNull(ev.checkpoint_kind);
+            self.setOwned(&self.checkpoint_id, ev.checkpoint_id);
+            self.setOwned(&self.checkpoint_kind, ev.checkpoint_kind);
             return;
         }
         if (std.mem.endsWith(u8, name, "permission_request")) {
-            self.checkpoint_kind = self.dupeOrNull("permission");
-            self.pending_permission_tool = self.dupeOrNull(ev.permission_tool_name);
-            self.pending_permission_summary = self.dupeOrNull(ev.permission_summary);
+            self.setOwned(&self.checkpoint_kind, "permission");
+            self.setOwned(&self.pending_permission_tool, ev.permission_tool_name);
+            self.setOwned(&self.pending_permission_summary, ev.permission_summary);
+            for (ev.permission_targets) |target| {
+                const text = if (target == .string) target.string else "(unreadable target)";
+                try self.pending_permission_targets.ensureUnusedCapacity(self.alloc, 1);
+                self.pending_permission_targets.appendAssumeCapacity(try self.alloc.dupe(u8, text));
+            }
             return;
         }
         if (std.mem.endsWith(u8, name, "user_question")) {
-            self.checkpoint_kind = self.dupeOrNull("question");
-            self.pending_question_prompt = self.dupeOrNull(ev.question_prompt);
+            self.setOwned(&self.checkpoint_kind, "question");
+            self.setOwned(&self.pending_question_prompt, ev.question_prompt);
+            try self.storeOptions(ev.question_options);
             return;
         }
         if (std.mem.endsWith(u8, name, "text_delta") or std.mem.eql(u8, name, "response.output_text.delta")) {
@@ -524,6 +665,7 @@ const Runner = struct {
             return;
         }
         if (std.mem.endsWith(u8, name, "tool_start") or std.mem.endsWith(u8, name, "subagent_start")) {
+            if (!try self.firstStart(ev.tool_id orelse "")) return;
             try cb.on_tool_start(cb.ctx, ev.tool_id orelse "", ev.tool_name orelse "tool", ev.tool_kind orelse "other", ev.tool_summary orelse "");
             return;
         }
@@ -532,10 +674,21 @@ const Runner = struct {
             return;
         }
         if (std.mem.endsWith(u8, name, "tool_end") or std.mem.endsWith(u8, name, "subagent_end")) {
+            if (!self.firstEnd(ev.tool_id orelse "")) return;
             try cb.on_tool_end(cb.ctx, ev.tool_id orelse "", ev.tool_status orelse "success", ev.tool_summary orelse "");
             return;
         }
         if (std.mem.endsWith(u8, name, "notice")) {
+            if (std.mem.eql(u8, ev.notice_kind orelse "", "queued")) {
+                var buffer: [64]u8 = undefined;
+                const position = ev.queue_position orelse 0;
+                const text = if (position > 0)
+                    std.mem.print(&buffer, "Waiting for capacity, position {d}", .{position}) catch return
+                else
+                    "Waiting for capacity";
+                try cb.on_notice(cb.ctx, text);
+                return;
+            }
             if (ev.text) |text| try cb.on_notice(cb.ctx, text);
             return;
         }
@@ -560,6 +713,23 @@ const Runner = struct {
         // Unknown events are ignored by design (forward compatibility).
     }
 };
+
+/// How long a cancelled turn waits for its denial to be accepted.
+const deny_on_cancel_ms: i64 = 2_000;
+
+fn noticeFailure(alloc: Allocator, callbacks: *const Callbacks, code: []const u8, message: []const u8) void {
+    const text = if (std.mem.eql(u8, code, "capacity_exhausted"))
+        "No capacity for another native session right now. Nothing ran; you can try again."
+    else if (std.mem.eql(u8, code, "queue_timeout"))
+        "Timed out waiting for capacity. Nothing ran; you can try again."
+    else {
+        const display = alloc.print("{s}: {s}", .{ code, message }) catch return;
+        defer alloc.free(display);
+        callbacks.on_notice(callbacks.ctx, display) catch {};
+        return;
+    };
+    callbacks.on_notice(callbacks.ctx, text) catch {};
+}
 
 pub const TurnError = error{
     TunnelRefused,
@@ -615,6 +785,26 @@ pub fn runTurn(
 
     while (true) {
         if (callbacks.cancel_flag.load(.seq_cst)) {
+            // An unanswered checkpoint would block new turns until it expires.
+            if (pending_answer) |answer| {
+                var denied = answer;
+                denied.decision = "deny";
+                denied.answer = null;
+                denied.selected = null;
+                var unset = std.atomic.Value(bool).init(false);
+                var outcome: transport.StreamOutcome = .{};
+                defer outcome.deinit(alloc);
+                transport.streamTurn(alloc, .{
+                    .model = model,
+                    .runtime_id = runtime_id,
+                    .tunnel_session_id = state.tunnel_session_id,
+                    .client_turn_id = client_turn_id,
+                    .handoff = .resumed,
+                    .checkpoint_answer = denied,
+                    .reasoning_effort = reasoning_effort,
+                    .hang_up_after_ms = deny_on_cancel_ms,
+                }, &unset, &runner, Runner.onEvent, &outcome) catch {};
+            }
             state.save();
             return .{ .cancelled = true, .assistant_text = state.assistant_text.toOwnedSlice(alloc) catch &.{} };
         }
@@ -661,7 +851,6 @@ pub fn runTurn(
             return error.TunnelFailed;
         };
 
-        const http_failed = outcome.error_code != null;
         const failed_code = outcome.error_code;
         if (failed_code) |code| {
             const message = outcome.error_message orelse "";
@@ -672,16 +861,11 @@ pub fn runTurn(
                 outcome.deinit(alloc);
                 continue;
             }
-            const display = alloc.print("{s}: {s}", .{ code, message }) catch null;
-            if (display) |d| {
-                defer alloc.free(d);
-                callbacks.on_notice(callbacks.ctx, d) catch {};
-            }
+            noticeFailure(alloc, callbacks, code, message);
             outcome.deinit(alloc);
             state.save();
             return error.TunnelFailed;
         }
-        _ = http_failed;
         outcome.deinit(alloc);
 
         if (!runner.saw_terminal) {
@@ -716,49 +900,29 @@ pub fn runTurn(
                     return error.TunnelFailed;
                 };
                 const cp_kind = runner.checkpoint_kind orelse "permission";
-                if (std.mem.eql(u8, cp_kind, "question")) {
-                    const prompt = runner.pending_question_prompt orelse "";
-                    const answer = callbacks.request_question(callbacks.ctx, alloc, prompt) catch |err| {
-                        if (err == error.Cancelled) {
-                            state.save();
-                            return .{ .cancelled = true, .assistant_text = &.{} };
-                        }
-                        return error.TunnelFailed;
-                    };
-                    defer alloc.free(answer);
-                    if (runner.answer_id) |old| alloc.free(old);
-                    runner.answer_id = alloc.dupe(u8, cp_id) catch return error.OutOfMemory;
-                    if (runner.answer_text) |old| alloc.free(old);
-                    runner.answer_text = try alloc.dupe(u8, answer);
-                    runner.answer_decision = null;
-                    pending_answer = .{
-                        .checkpoint_id = runner.answer_id.?,
-                        .kind = .question,
-                        .answer = runner.answer_text.?,
-                    };
+                const is_question = std.mem.eql(u8, cp_kind, "question");
+                // A turn cancelled before its prompt appears is denied above.
+                if (callbacks.cancel_flag.load(.seq_cst)) {
+                    pending_answer = try runner.checkpointAnswer(cp_id, is_question, "deny");
+                    continue;
+                }
+                // A prompt that cannot be shown is a denial, never an open
+                // checkpoint.
+                if (is_question) {
+                    const options: ?[]const QuestionOption = if (runner.pending_question_options) |list| list.items else null;
+                    const answer = callbacks.request_question(callbacks.ctx, alloc, runner.pending_question_prompt orelse "", options) catch .declined;
+                    runner.answer.deinit(alloc);
+                    runner.answer = answer;
+                    pending_answer = try runner.checkpointAnswer(cp_id, true, null);
                 } else {
                     const allowed = callbacks.request_permission(
                         callbacks.ctx,
                         alloc,
                         runner.pending_permission_tool orelse "tool",
                         runner.pending_permission_summary orelse "",
-                    ) catch |err| {
-                        if (err == error.Cancelled) {
-                            state.save();
-                            return .{ .cancelled = true, .assistant_text = &.{} };
-                        }
-                        return error.TunnelFailed;
-                    };
-                    if (runner.answer_id) |old| alloc.free(old);
-                    runner.answer_id = alloc.dupe(u8, cp_id) catch return error.OutOfMemory;
-                    if (runner.answer_text) |old| alloc.free(old);
-                    runner.answer_text = null;
-                    runner.answer_decision = if (allowed) "allow" else "deny";
-                    pending_answer = .{
-                        .checkpoint_id = runner.answer_id.?,
-                        .kind = .permission,
-                        .decision = runner.answer_decision,
-                    };
+                        runner.pending_permission_targets.items,
+                    ) catch false;
+                    pending_answer = try runner.checkpointAnswer(cp_id, false, if (allowed) "allow" else "deny");
                 }
                 if (runner.runtime_session_id) |rsid| {
                     state.rememberBinding(runtime_id, model, rsid, "live") catch {};
@@ -775,11 +939,7 @@ pub fn runTurn(
                     continue;
                 }
                 const message = runner.failed_message orelse "";
-                const display = alloc.print("{s}: {s}", .{ code, message }) catch null;
-                if (display) |d| {
-                    defer alloc.free(d);
-                    callbacks.on_notice(callbacks.ctx, d) catch {};
-                }
+                noticeFailure(alloc, callbacks, code, message);
                 state.save();
                 return error.TunnelFailed;
             },
@@ -798,12 +958,28 @@ test "tunnel allowlist maps the three v1 models" {
     try std.testing.expect(lookupOffer("constellation/auto") == null);
 }
 
-test "locality gate refuses shared hosts and allows loopback" {
-    try std.testing.expect(!isLocalBaseUrl("https://infer.cxn.sh/api/v1"));
-    try std.testing.expect(!isLocalBaseUrl("https://router.cxn.sh"));
-    try std.testing.expect(isLocalBaseUrl("http://127.0.0.1:8080/api/v1"));
-    try std.testing.expect(isLocalBaseUrl("http://localhost:9000"));
-    try std.testing.expect(!isLocalBaseUrl("https://appliance.example.com"));
+test "tunnel turns need https except on loopback" {
+    try std.testing.expect(isAllowedBaseUrl("https://infer.cxn.sh/api/v1"));
+    try std.testing.expect(isAllowedBaseUrl("https://appliance.example.com:8443"));
+    try std.testing.expect(isAllowedBaseUrl("http://127.0.0.1:8080/api/v1"));
+    try std.testing.expect(isAllowedBaseUrl("http://[::1]:8080/api/v1"));
+    try std.testing.expect(isAllowedBaseUrl("http://localhost:9000"));
+    try std.testing.expect(!isAllowedBaseUrl("http://infer.cxn.sh/api/v1"));
+    try std.testing.expect(!isAllowedBaseUrl("http://127.0.0.1:80@example.com/"));
+    try std.testing.expect(!isAllowedBaseUrl("http://127.0.0.1.example.com/"));
+    try std.testing.expect(!isAllowedBaseUrl("ftp://localhost/"));
+    try std.testing.expect(!isAllowedBaseUrl("infer.cxn.sh"));
+}
+
+test "permission details show everything and state cuts" {
+    const alloc = std.testing.allocator;
+    const targets = [_][]const u8{ "/a", "/b\r\u{202e}" };
+    const text = try permissionDetails(alloc, "Bash", "ls\nrm -rf /\x1b[2K\xff", &targets);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("Bash\nls\u{240a}\nrm -rf /\u{241b}[2K<0xFF>\n\nTargets:\n- /a\n- /b\u{240d}<U+202E>", text);
+    const cut = try visibleText(alloc, "abcd\u{e9}f", 5, .one_line);
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings("abcd [truncated: 3 more bytes not shown]", cut);
 }
 
 test "runtime selection parses aliases and off" {

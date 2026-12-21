@@ -1,17 +1,20 @@
 # Raw tunnel mode — design (Phase 1, v2)
 
 Status: investigation and design only. No code in this document is shipped.
-v2 revises v1 to match operator decisions D3–D6 in the router's
+v2 revises v1 to match operator decisions D3 and D4 in the router's
 `docs/cxn-router/CREDENTIAL-BROKER-PLAN.md` (branch
 `feat/credential-broker`). The headline change is D4: the vendor
 runtime runs its own tools on the infer host as an unmodified full
 agent, and `cxn` executes no tools in tunnel mode. Client-side tool
 hosting and parking (v1 section 5's recommendation) is out, including
-as a negotiated option. D6 adds that vendor-program runtimes run only
-on self-hosted, workspace-owned appliances, so co-location is a
-deployment requirement enforced before the first turn. D5 sequences
-runtimes with Claude Code first. D3 puts vendor login on the appliance;
-`cxn` only surfaces login status and errors.
+as a negotiated option. D3 keeps vendor login out of `cxn`, which only
+surfaces login status and errors.
+
+D5 (disabling some runtimes) and D6 (tunnel turns only to a router on the
+user's own machine) are withdrawn. The operator chose hosted native
+sessions, one sandbox per workspace on infer. Any router reached over
+HTTPS may serve a tunnel turn. The router's side is in its
+`docs/cxn-router/RUNTIME-MODES.md`, section 4.
 This document was written against `cxn v0.2.2` on this branch and a
 read-only inspection of the router at
 `/home/agi/Projects/constellation-workspace/constellation-router`.
@@ -288,7 +291,7 @@ runtimes today runs as an unmodified full agent with its own tools on
 behalf of a harness client: Claude parks harness tools, Codex and
 Muse disable tools, and Antigravity is a wire reimplementation.
 Second, enabling any of them as a full agent is router-side work on
-the pinned vendor binary. D4/D5 settle the direction — Claude first
+the pinned vendor binary. D4 settles the direction — Claude first
 as a full agent, then Codex, then Muse, then `agy` — and section 5
 records what `cxn` sends and relays given that direction.
 
@@ -319,13 +322,12 @@ behavior), `claude-code`, `codex`, and `muse-code`. There is no
 `auto`/`antigravity` value in v1: workflow aliases and `auto` are
 rejected in tunnel mode (settled, former open question 9), and
 Antigravity is omitted until the router runs the real `agy` binary
-(settled, former open question 1; decision D5). Runtime rollout
+(settled, former open question 1). Runtime rollout
 order is Claude Code first (its real binary is already in the router
-image), then Codex via `codex app-server`, then Muse, then `agy`
-(D5). `cxn` offers only runtimes the connected router advertises for
+image), then Codex via `codex app-server`, then Muse, then `agy`.
+`cxn` offers only runtimes the connected router advertises for
 tunnel mode in its `/models` capabilities (section 8.1); a runtime
-the router has disabled (D5) is not offered, and selecting it by
-flag or env fails with `runtime_disabled` before any turn is sent.
+the router does not advertise is not offered.
 Precedence follows the established chain: flag > env > setting >
 built-in default `off`. A tunnel/model combination the router does
 not offer fails with a clear error naming both values; it never
@@ -339,49 +341,25 @@ first turn.
 Invoking the binary as `cxn` remains the gate for any Constellation
 behavior, tunnel included. Bare `fx` never tunnels.
 
-### 4.1a Co-location gate (D6)
+### 4.1a Before the first turn
 
-D4 means the runtime's tools act on the infer host, so tunnel mode
-is only correct when the workspace lives on, or syncs to, that host.
-D6 makes this a deployment requirement: vendor-program runtimes run
-only on self-hosted, workspace-owned appliances, never on the shared
-`infer.cxn.sh` host. `cxn` enforces co-location itself, before the
-first turn, by two independent checks that must both pass:
+`cxn` checks two things before it sends a tunnel turn:
 
-1. **Router capability (router-enforced).** The router advertises
-   `raw-tunnel-v1` in `x-constellation-capabilities` on `/models`
-   only when it runs self-hosted with vendor runtimes enabled. A
-   shared/public host never advertises it. If the capability is
-   absent, `cxn` refuses tunnel mode with:
-   "Tunnel mode needs a self-hosted Constellation appliance with
-   vendor runtimes. This router does not advertise raw-tunnel-v1."
-2. **Client locality (cxn-enforced).** `cxn` additionally requires
-   the active base URL (`resolveBaseUrl()`) to be local to this
-   machine, because a self-hosted appliance on another host does
-   not satisfy D4 unless its workspace is the session workspace.
-   Local means one of:
-   - the URL host is loopback (`127.0.0.1`, `::1`, `localhost`); or
-   - the user has declared this exact host as their appliance via
-     `CXN_TUNNEL_APPLIANCE=<host[:port]>` (env) or the `tunnel_appliance`
-     setting, and the base URL host equals it exactly. This covers
-     a home-lab appliance serving a synced workspace; the
-     declaration is a trust statement by the user, recorded in the
-     session record, never inferred from the URL alone.
-   The shared hosts `infer.cxn.sh` and `router.cxn.sh` never pass
-   check 2, even if a stray capability were advertised. Failure
-   message: "Refusing tunnel mode: '<host>' is not a local
-   appliance. Point CXN_ROUTER_URL at a self-hosted appliance on
-   this machine or declare it with CXN_TUNNEL_APPLIANCE."
+1. **Transport.** The router URL is `https://`, or plain `http://` to
+   this machine (`localhost`, `127.0.0.1`, `::1`). A URL with user
+   information in it is refused.
+2. **Capability.** The router advertises `raw-tunnel-v1` in
+   `x-constellation-capabilities` on `/models`.
 
-Defense in depth: the router independently refuses tunnel requests
-on a shared host or without vendor runtimes enabled with error code
-`not_colocated` (section 8.6), so a buggy or hostile client cannot
-talk a shared host into running vendor programs. Login is out of
-band under D3: vendor login runs through the vendor's own program
-on the appliance, driven by the router and web app. `cxn` surfaces
-only the login status the router reports in catalog/notice events
-(`login_required` errors, section 8.6) and never runs, prompts for,
-or relays vendor credentials itself.
+If either fails, `cxn` says why and sends nothing.
+
+The runtime's tools run where the router hosts the native session. With a
+hosted router that is the workspace's sandbox, not the directory `cxn` was
+started in. `cxn` does not sync files between the two.
+
+Vendor login runs outside `cxn`, through the router and web app. `cxn`
+shows the login status the router reports (`login_required`, section 8.6)
+and never prompts for or relays vendor credentials.
 
 ### 4.2 What goes on the wire per turn
 
@@ -484,11 +462,8 @@ Consequences, stated once:
   events and renders it in the existing transcript and ACP
   tool-call updates (section 8.3). Displayed output is terminal-safe
   text (R4.6), never re-executed, never fed back as prompt content.
-- Because tools act on the infer host, D6 co-location (section
-  4.1a) is a correctness requirement, not a deployment nicety: the
-  workspace lives on, or syncs to, the appliance host. A tunnel
-  session against a non-local router is refused before the first
-  turn.
+- Tools act on the host of the native session (section 4.1a), not in
+  `cxn`'s working directory.
 - The compliance story strengthens under D4. The binary, its system
   prompt, its tools, and its permission policy are entirely
   vendor-owned; `cxn` is a UI in front of a supported interface.
@@ -505,12 +480,12 @@ Consequences, stated once:
 - Codex: sessionful `codex app-server` threads per binding with the
   runtime's own tools in the appliance workspace (today: ephemeral,
   tools stripped, server requests refused, section 3.2). Rollout
-  after Claude (D5).
+  after Claude.
 - Muse: run with its own tools enabled (today: shell/write/web
   disabled, preset `empty`, `--no-session-log`, section 3.3). Treat
   Muse as text-only in `cxn`'s picker until the router advertises
   tunnel tool support for it; the enabling change is router-side.
-- `agy`: omitted until the router adds the real binary (D5).
+- `agy`: omitted until the router adds the real binary.
 
 ### 5.2 Checkpoints are for humans, not tools
 
@@ -672,12 +647,12 @@ sense, inside code spans where the exact token matters.
 - `GET /models` MUST include header
   `x-constellation-capabilities: signaling-v1, raw-tunnel-v1`
   (tokens comma-separated; `raw-tunnel-v1` present only under the
-  conditions in section 4.1a check 1). Existing tokens unchanged.
+  when the router can host native sessions). Existing tokens unchanged.
 - Each tunnel-capable catalog entry in the `/models` JSON body MUST
   carry additive fields: `runtime` (one of `claude-code`, `codex`,
   `muse-code`), `tunnel: true`, and `image_input` (one of
   `native`, `text_only`, `rejected`; section 11, question 8). Offers
-  for D5-disabled runtimes MUST NOT carry `tunnel: true`.
+  the router cannot host MUST NOT carry `tunnel: true`.
 - `cxn` MUST refuse tunnel mode when `raw-tunnel-v1` is absent,
   with the section 4.1a message, before sending any tunnel request.
 
@@ -747,8 +722,9 @@ section 8.6; fail closed, never silently drop or rewrite):
   where the runtime supports an equivalent, else ignores it.
 - Checkpoint-answer requests MUST carry
   `"checkpoint_answer": {"checkpoint_id": "<id>", "kind":
-  "permission"|"question", ...}` (section 8.4) and MUST NOT carry
-  `handoff` or a user `input` item.
+  "permission"|"question", ...}` inside `constellation` (section 8.4),
+  with an empty `input`. `cxn` still sends `handoff` on an answer, and
+  the router ignores it.
 - Size caps: total body bounded by the existing public request cap;
   `handoff_transcript` additionally capped as above. Over-cap is
   `invalid_tunnel_request`.
@@ -770,13 +746,13 @@ stream; the router MUST close the HTTP body after it.
 
 | Event | Data fields (beyond common) | Meaning |
 |---|---|---|
-| `constellation.notice` | `kind`: `session_started`\|`session_resumed`\|`handoff_applied`\|`session_reseeded`\|`login_status`; `text`: string | Informational; render in transcript, never prompt content. `login_status` text carries the D3 status from the appliance login flow. |
+| `constellation.notice` | `kind`: `queued` (with `position`: int)\|`session_started`\|`session_resumed`\|`handoff_applied`\|`session_reseeded`\|`login_status`; `text`: string | Informational; render in transcript, never prompt content. `queued` means the turn waits for capacity; `cxn` shows "Waiting for capacity, position N". `login_status` text carries the D3 status from the appliance login flow. |
 | `constellation.text_delta` | `delta`: string | Assistant text chunk. |
 | `constellation.reasoning_delta` | `delta`: string | Reasoning chunk as the runtime exposes it; empty where the runtime exposes none. |
 | `constellation.tool_start` | `tool`: {`id`, `name`, `kind`: `shell`\|`read`\|`write`\|`search`\|`web`\|`subagent`\|`other`, `summary`: string, `parent_tool_id`: string\|null} | Runtime began a tool call on the appliance. `summary` is a short human label (command or path), not full arguments. |
 | `constellation.tool_output` | `tool_id`: string, `delta`: string, `stream`: `stdout`\|`stderr`\|`progress` | Incremental tool output. Bounded per event by router cap; `cxn` caps retained display per R3.7. |
 | `constellation.tool_end` | `tool_id`: string, `status`: `success`\|`error`\|`cancelled`, `summary`: string | Tool finished. `summary` short; full output already streamed via `tool_output`. |
-| `constellation.subagent_start` | `subagent`: {`id`, `label`: string, `parent_tool_id`: string\|null} | Runtime spawned a subagent. Pair with `tool_start` kind `subagent` bearing the same id. |
+| `constellation.subagent_start` | `subagent`: {`id`, `label`: string, `parent_tool_id`: string\|null} | Runtime spawned a subagent. Pair with `tool_start` kind `subagent` bearing the same id; `cxn` shows the pair once. |
 | `constellation.subagent_end` | `subagent_id`: string, `status`: `success`\|`error`\|`cancelled`, `summary`: string | Subagent finished. |
 | `constellation.permission_request` | `permission`: {`id` (= checkpoint id), `tool_name`, `summary`, `targets`: [string]} | Runtime asks permission. Always followed by `constellation.checkpoint`. |
 | `constellation.user_question` | `question`: {`id` (= checkpoint id), `prompt`: string, `options`: [{`id`, `label`}] \| null} | Runtime asks the user. `options: null` means free text. Always followed by checkpoint. |
@@ -786,7 +762,8 @@ stream; the router MUST close the HTTP body after it.
 | `constellation.failed` | `error`: {`code`, `message`, `retryable`: bool} | Turn failed; codes in section 8.6. Stable codes only, no provider internals (existing router discipline). |
 
 Answer round-trip: the next `POST /responses` for the same binding
-MUST carry `checkpoint_answer` before any new user turn:
+MUST carry `checkpoint_answer`, inside the `constellation` object, before
+any new user turn:
 
 ```json
 "checkpoint_answer": {
@@ -809,6 +786,24 @@ MUST carry `checkpoint_answer` before any new user turn:
   "selected": ["<option id>", ...]
 }
 ```
+
+```json
+"checkpoint_answer": {
+  "checkpoint_id": "<id>",
+  "kind": "question",
+  "decision": "deny"
+}
+```
+
+A question with `options` is answered with `selected`, and one whose
+`options` is null with `answer`. `decision: "deny"` declines a question.
+Several questions arrive as consecutive checkpoints. When the user cancels
+the turn at a prompt, `cxn` sends `decision: "deny"` and then disconnects,
+so no checkpoint is left open.
+
+A permission prompt shows the whole `summary` and every `targets` entry.
+Control characters and invisible characters are made visible, and any cut
+is stated.
 
 Router rules: an answer naming an unknown/finished checkpoint is
 `unknown_checkpoint` (400). A new user turn while a checkpoint is
@@ -858,8 +853,8 @@ per R4.6 at render); `code` is the stable machine token.
 
 | Code | HTTP | Retryable | Meaning / `cxn` behaviour |
 |---|---|---|---|
-| `runtime_disabled` | 403 | no | Runtime has no real vendor program path (D5) or is not enabled on this appliance. `cxn` refuses the turn, names the runtime, offers harness mode as a separate explicit choice. |
-| `not_colocated` | 403 | no | Router is a shared host, or vendor runtimes are not enabled here (D6). `cxn` refuses with the section 4.1a guidance. |
+| `capacity_exhausted` | 429 | yes | No room for another native session. `cxn` says so and the user may retry; it never retries on its own. |
+| `queue_timeout` | 503 | yes | The turn waited too long for capacity. Same handling as `capacity_exhausted`. |
 | `login_required` | 401 | no | No usable vendor login on the appliance (D3). `cxn` shows the router message and points to the web-app login flow; offers no credential prompt. |
 | `session_expired` | 409 | yes, once | Binding's native session is gone (restart/expiry). `cxn` retries once with `handoff: "transcript"` (section 7.3). |
 | `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. `cxn` re-renders the outstanding checkpoint. |
@@ -891,17 +886,16 @@ points, labelled `downstream-hook` in each PR description. Steps
 are PR-sized and independently mergeable; each step lists its own
 patch-surface delta (cumulative worst case: 30 → 31).
 
-**Step 1 — Selection, co-location gate, capability negotiation.**
+**Step 1 — Selection, transport check, capability negotiation.**
 New `src/constellation/tunnel.zig` (selection resolution:
-`--tunnel <runtime>` / `CXN_TUNNEL` / `tunnel` setting /
-`CXN_TUNNEL_APPLIANCE`; alias and `auto` rejection; loopback-or-
-declared locality check; both section 4.1a refusal messages).
+`--tunnel <runtime>` / `CXN_TUNNEL` / `tunnel` setting; alias and `auto` rejection; both section 4.1a
+refusal messages).
 Register the flag in `src/main.zig` parsing (pattern of `--profile`,
 already counted: +0) and optionally `scripts/cli_shape_registry.json`
 (already counted: +0) per R5.1. Catalog: record `raw-tunnel-v1` and
 per-offer `runtime`/`image_input` in
 `src/constellation/catalog.zig` (downstream: +0). Tests: precedence,
-refusals, shared-host denial. Delta: **+0 files.**
+refusals. Delta: **+0 files.**
 
 **Step 2 — Tunnel serializer and SSE reducer (text path).**
 New `src/constellation/tunnel_transport.zig`: section 8.3 request
@@ -967,10 +961,9 @@ existing Constellation e2e fixture pattern.
 
 Unit (`zig build test-constellation`, in the new downstream files):
 
-1. Selection/co-location: precedence flag > env > setting > off;
-   alias/`auto`/D5-disabled runtime rejected by name; shared-host
-   base URL refused; loopback passes; declared-appliance host
-   passes only on exact match; missing `raw-tunnel-v1` refused.
+1. Selection: precedence flag > env > setting > off; alias/`auto`
+   rejected by name; HTTPS allowed for any host; plain HTTP allowed
+   only for loopback; missing `raw-tunnel-v1` refused.
 2. Serializer: body never contains `instructions`, `tools`, or a
    signaling envelope; input shapes match section 8.3 (a)/(b)/(c)
    exactly; oversize handoff rejected client-side.
@@ -1006,9 +999,9 @@ E2E (`tests/e2e/cxn-raw-tunnel.test.ts`):
     user turn; B → A resumes with no handoff resent; stub-forced
     `session_expired` triggers exactly one reseeded retry with the
     same `client_turn_id`.
-12. Refusals: shared-host base URL and missing capability refuse
-    pre-turn with zero tunnel requests sent; `runtime_disabled`,
-    `not_colocated`, `login_required` each render their message and
+12. Refusals: plain HTTP to another host and missing capability refuse
+    pre-turn with zero tunnel requests sent; `capacity_exhausted`,
+    `queue_timeout`, `login_required` each render their message and
     send no retry; cancel mid-stream reaches the stub as disconnect
     and no further request follows.
 
@@ -1022,7 +1015,7 @@ with the router thread; not claimed here.
 ## 11. Settled questions, concrete proposals, and what remains open
 
 Settled by operator decision (v1 numbering): 1 (agy omitted until
-real binary; D5), 2 (D4: no client-side hosting at all), 3 (moot as
+real binary), 2 (D4: no client-side hosting at all), 3 (moot as
 asked; sessionful native sessions required, section 8.5), 4 (D4:
 Muse runs its own tools router-side; text-only in `cxn` until
 advertised), 6 (workspace capture: dropped in tunnel mode — the
@@ -1068,7 +1061,7 @@ Remaining open questions:
    decides.
 2. Codex sessionful threads: lifetime, resume surface, and tool
    enablement flags on the pinned `codex app-server` version
-   (router-side spike, D5 order second).
+   (router-side spike, second in order).
 3. Muse: which flags enable its own tools and sessionful runs on
    the pinned version, replacing `--disable-*`/`--no-session-log`?
 4. Checkpoint timeout value and expiry behaviour per runtime
@@ -1082,11 +1075,8 @@ Remaining open questions:
 7. ACP clients without a question flow: is TUI-prompt fallback
    acceptable for ACP sessions, or must question checkpoints fail
    the turn on such clients?
-8. Declared-appliance sync proof: section 4.1a check 2 trusts the
-   user's declaration that a remote appliance host holds the
-   workspace. Is a stronger attestation (router-signed workspace
-   identity echoed in catalog) required before `runtime` tool
-   execution against a non-loopback appliance is offered?
+8. Workspace files: a hosted session's sandbox does not hold the files
+   in the user's local workspace. How they get there is undecided.
 
 ## 12. Non-goals for Phase 1
 
@@ -1094,9 +1084,8 @@ Remaining open questions:
   is the deliverable.
 - No client-side tool execution, parking, or tool-schema sending in
   tunnel mode, under any configuration (D4).
-- No tunnel mode against the shared `infer.cxn.sh` host (D6).
 - No Antigravity/Codex-direct/SuperGrok/Cursor/Zen tunnel offers
-  until real vendor programs exist (D5).
+  until real vendor programs exist.
 - No new endpoint, auth flow, vendor login, or credential handling
   in `cxn` (D3).
 - No revival of the archived local-console work
@@ -1112,13 +1101,14 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
 - Selection: `--tunnel <runtime>` / `CXN_TUNNEL` / `FX_MODEL` pinning;
   three-model allowlist (`anthropic/claude-opus-5-6` →
   `claude-code`; `gpt-6.3-astra`, `muse-ember-1.1` → `muse-code`).
-- Gate: loopback-or-declared-appliance locality plus the
-  `raw-tunnel-v1` catalog capability, with the section 4.1a refusal
-  messages; catalog and ACP model options filtered to the allowlist.
+- Gate: HTTPS, or plain HTTP to loopback, plus the `raw-tunnel-v1`
+  catalog capability; catalog and ACP model options filtered to the
+  allowlist. A session on any other model is refused.
 - Transport/runner: section 8.3 serializer (never instructions or
   tools), section 8.4 SSE reduction, permission checkpoint via ACP
   `session/request_permission`, question checkpoint via direct
-  `elicitation/create` where the client supports form elicitation,
+  `elicitation/create` where the client supports form elicitation
+  (declined otherwise),
   `session_expired` one-time transcript reseed, sidecar state at
   `~/.fx/tunnel-sessions/`.
 - Live T3 wiring on the operator machine: three ACP-registry
@@ -1127,9 +1117,9 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
   (Anthropic for Opus, Meta for the Muse models), because T3
   resolves one icon per provider instance, not per model.
 
-Not yet live: an appliance serving section 8 (router B2). Against
-the shared `infer.cxn.sh` host the gate refuses tunnel turns with a
-visible notice, by design (D6). Interactive TUI tunnel sessions and
+Not yet live: a hosted router that advertises `raw-tunnel-v1`. Until
+`infer.cxn.sh` does, tunnel turns to it are refused with a visible
+notice. Interactive TUI tunnel sessions and
 `cxn ask --tunnel` are not implemented; ACP/T3 is the v1 surface.
 Patch-surface delta for this implementation: +0 upstream-owned
 files (all upstream touches are in already-counted hook files).

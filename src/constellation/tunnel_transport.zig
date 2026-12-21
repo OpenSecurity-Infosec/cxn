@@ -49,6 +49,9 @@ pub const TurnRequest = struct {
     handoff_transcript: ?[]const u8 = null,
     checkpoint_answer: ?CheckpointAnswer = null,
     reasoning_effort: ?[]const u8 = null,
+    /// Delivers the request, waits at most this long for the response head,
+    /// then disconnects. Disconnecting ends the native turn.
+    hang_up_after_ms: ?i64 = null,
 };
 
 pub fn buildTurnBody(alloc: Allocator, req: TurnRequest) ![]u8 {
@@ -127,6 +130,7 @@ pub const TunnelEvent = struct {
     runtime_session_id: ?[]const u8 = null,
     // notice
     notice_kind: ?[]const u8 = null,
+    queue_position: ?i64 = null,
     text: ?[]const u8 = null,
     delta: ?[]const u8 = null,
     // tool activity
@@ -142,7 +146,10 @@ pub const TunnelEvent = struct {
     checkpoint_kind: ?[]const u8 = null,
     permission_tool_name: ?[]const u8 = null,
     permission_summary: ?[]const u8 = null,
+    permission_targets: []const std.json.Value = &.{},
     question_prompt: ?[]const u8 = null,
+    /// Null when the question takes free text.
+    question_options: ?[]const std.json.Value = null,
     // completed / failed
     binding_state: ?[]const u8 = null,
     error_code: ?[]const u8 = null,
@@ -158,6 +165,11 @@ fn strField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 fn objField(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
     const v = obj.get(key) orelse return null;
     return if (v == .object) v.object else null;
+}
+
+fn arrayField(obj: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
+    const v = obj.get(key) orelse return null;
+    return if (v == .array) v.array.items else null;
 }
 
 /// Parses one event and invokes `cb` while every borrowed slice is
@@ -184,7 +196,11 @@ pub fn dispatchEvent(
     ev.runtime_session_id = strField(root, "runtime_session_id");
     ev.text = strField(root, "text");
     ev.delta = strField(root, "delta");
-    if (objField(root, "notice")) |notice| ev.notice_kind = strField(notice, "kind");
+    ev.notice_kind = strField(root, "kind");
+    if (objField(root, "notice")) |notice| ev.notice_kind = strField(notice, "kind") orelse ev.notice_kind;
+    if (root.get("position")) |position| {
+        if (position == .integer) ev.queue_position = position.integer;
+    }
     if (objField(root, "tool")) |tool| {
         ev.tool_id = strField(tool, "id");
         ev.tool_name = strField(tool, "name");
@@ -198,7 +214,7 @@ pub fn dispatchEvent(
         ev.tool_kind = "subagent";
         ev.parent_tool_id = strField(sub, "parent_tool_id");
     }
-    ev.tool_id = ev.tool_id orelse strField(root, "tool_id");
+    ev.tool_id = ev.tool_id orelse strField(root, "tool_id") orelse strField(root, "subagent_id");
     ev.tool_status = strField(root, "status");
     ev.tool_summary = ev.tool_summary orelse strField(root, "summary");
     ev.tool_stream = strField(root, "stream");
@@ -206,10 +222,12 @@ pub fn dispatchEvent(
         ev.checkpoint_id = strField(perm, "id");
         ev.permission_tool_name = strField(perm, "tool_name");
         ev.permission_summary = strField(perm, "summary");
+        ev.permission_targets = arrayField(perm, "targets") orelse &.{};
     }
     if (objField(root, "question")) |question| {
         ev.checkpoint_id = strField(question, "id");
         ev.question_prompt = strField(question, "prompt");
+        ev.question_options = arrayField(question, "options");
     }
     if (objField(root, "checkpoint")) |checkpoint| {
         ev.checkpoint_id = strField(checkpoint, "id");
@@ -426,6 +444,22 @@ pub fn streamTurn(
     var http_request = opened.take();
     defer http_request.deinit();
 
+    // Closes the socket on cancellation, so a turn that is queued or running
+    // a silent tool can be cancelled. Silence itself never fails a turn.
+    const deadline: ?std.Io.Clock.Timestamp = if (req.hang_up_after_ms) |ms| .fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(ms),
+    }) else null;
+    var watch: gateway_client.ConnectionWatch = .init(.{
+        .patient = true,
+        .stall_timeout_ms = std.math.maxInt(i64),
+    });
+    defer watch.stop();
+    if (http_request.connection) |connection| {
+        try watch.start(cancel_flag, deadline, connection.stream_writer.stream);
+    }
+    if (watch.armHead()) |err| return err;
+
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [8192]u8 = undefined;
     var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
@@ -435,8 +469,10 @@ pub fn streamTurn(
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     var head_buffer: [16 * 1024]u8 = undefined;
-    var response = try http_request.receiveHead(&head_buffer);
+    var response = http_request.receiveHead(&head_buffer) catch |err| return watch.failure(err);
+    if (watch.commitHead()) |err| return err;
     outcome.http_status = response.head.status;
+    if (req.hang_up_after_ms != null) return;
     var transfer: [64 * 1024]u8 = undefined;
     const reader = response.reader(&transfer);
 
@@ -461,7 +497,7 @@ pub fn streamTurn(
         return;
     }
 
-    try reduceSse(alloc, reader, ctx, cb, cancel_flag);
+    reduceSse(alloc, reader, ctx, cb, cancel_flag) catch |err| return watch.failure(err);
 }
 
 test "buildTurnBody never serializes instructions or tools" {
