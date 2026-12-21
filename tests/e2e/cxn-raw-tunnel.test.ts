@@ -33,7 +33,7 @@ const TUNNEL_MODELS = [
   { id: "openai/gpt-5.4", object: "model", owned_by: "codex" },
 ];
 
-type Turn = string | (() => Response);
+type Turn = string | (() => Response | Promise<Response>);
 
 function errorTurn(status: number, code: string): Turn {
   return () => new Response(JSON.stringify({ error: { code, message: "server text" } }), { status, headers: { "content-type": "application/json" } });
@@ -200,7 +200,7 @@ afterEach(async () => {
   while (cleanupDirs.length > 0) rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
 });
 
-async function startTunnelSession(appliance: ReturnType<typeof startFakeAppliance>, homeDir: string, workDir: string) {
+async function startTunnelSession(appliance: ReturnType<typeof startFakeAppliance>, homeDir: string, workDir: string, resume?: string) {
   const client = new AcpClient(
     workDir,
     cleanEnv({
@@ -213,9 +213,11 @@ async function startTunnelSession(appliance: ReturnType<typeof startFakeApplianc
   cleanupClients.push(client);
   const initResp = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
   expect(initResp.error).toBeUndefined();
-  const newResp = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+  const newResp = resume
+    ? await client.request("session/load", { sessionId: resume, cwd: workDir, mcpServers: [] })
+    : await client.request("session/new", { cwd: workDir, mcpServers: [] });
   expect(newResp.error).toBeUndefined();
-  const sessionId = newResp.result.sessionId as string;
+  const sessionId = resume ?? (newResp.result.sessionId as string);
   const setModel = await client.request("session/set_config_option", {
     sessionId,
     configId: "model",
@@ -474,6 +476,77 @@ describe("cxn raw tunnel mode", () => {
     expect(text).toContain("END\n\nTargets:\n- /one\n- /two\u240d");
     expect(call.title).toContain("ls\u240arm -rf /");
     expect(JSON.stringify(client.serverRequests)).not.toContain("\u202e");
+  }, TIMEOUT);
+
+  test("cancelling while an answer is being delivered denies the checkpoint", async () => {
+    let arrived = () => {};
+    const waiting = new Promise<void>((done) => (arrived = done));
+    const { appliance, client, sessionId } = await session([
+      permissionTurn(), () => { arrived(); return new Promise<Response>(() => {}); }, doneTurn,
+    ]);
+    client.onServerRequest = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    const pending = client.request("session/prompt", prompt(sessionId));
+    await waiting;
+    client.notify("session/cancel", { sessionId });
+    expect((await pending).result.stopReason).toBe("cancelled");
+    expect(answers(appliance).slice(1).map((a) => [a.checkpoint_id, a.decision])).toEqual([["cp-1", "allow"], ["cp-1", "deny"]]);
+  }, TIMEOUT);
+
+  test("recovers from a checkpoint an earlier process left open", async () => {
+    const { appliance, client, sessionId } = await session([doneTurn, errorTurn(409, "checkpoint_outstanding"), doneTurn]);
+    await client.request("session/prompt", prompt(sessionId, "first"));
+    expect((await client.request("session/prompt", prompt(sessionId, "second"))).result.stopReason).toBe("end_turn");
+    const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body as any);
+    expect(posts.map((b) => b.constellation.handoff)).toEqual(["fresh", "resume", "transcript"]);
+    expect(posts[2].input[0].handoff_transcript).toBe("user: first\n\nassistant: done\n\n");
+    expect(posts[2].input[1].content).toBe("second");
+    expect(JSON.stringify(client.updates())).toContain("It was not approved");
+  }, TIMEOUT);
+
+  test("loads the conversation in a new process and resumes the native session", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const appliance = startFakeAppliance([doneTurn, errorTurn(502, "runtime_failed"), doneTurn]);
+    cleanupRouters.push(appliance.stop);
+    const first = await startTunnelSession(appliance, homeDir, workDir);
+    expect((await first.client.request("session/prompt", prompt(first.sessionId, "remember me"))).result.stopReason).toBe("end_turn");
+    expect((await first.client.request("session/prompt", prompt(first.sessionId, "this one fails"))).result.stopReason).toBe("refused");
+    await first.client.close();
+    const second = await startTunnelSession(appliance, homeDir, workDir, first.sessionId);
+    const replayed = JSON.stringify(second.client.updates());
+    expect(replayed).toContain("remember me");
+    expect(replayed).toContain("done");
+    expect(replayed).toContain("this one fails");
+    expect((await second.client.request("session/prompt", prompt(first.sessionId))).result.stopReason).toBe("end_turn");
+    const envelopes = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body!.constellation as any);
+    expect(envelopes.map((e) => e.handoff)).toEqual(["fresh", "resume", "resume"]);
+    expect(envelopes[2].tunnel_session_id).toBe(envelopes[0].tunnel_session_id);
+  }, TIMEOUT);
+
+  test("never offers a permission it cannot show whole", async () => {
+    const orphan = tunnelSse([ev("checkpoint", { checkpoint: { id: "cp-1", kind: "permission" } })]);
+    const { appliance, client, sessionId } = await session([
+      permissionTurn({ summary: "x".repeat(128 * 1024 - 3) + "END" }), doneTurn,
+      permissionTurn({ summary: "x".repeat(128 * 1024 + 1) }), doneTurn,
+      orphan, doneTurn,
+    ]);
+    client.onServerRequest = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    for (let i = 0; i < 3; i++) expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
+    expect(client.serverRequests).toHaveLength(1);
+    expect(client.serverRequests[0].params.toolCall.content[0].content.text).toEndWith("xEND");
+    expect(answers(appliance).filter(Boolean).map((a) => a.decision)).toEqual(["allow", "deny", "deny"]);
+    expect(JSON.stringify(client.updates())).toContain("too long to show in full");
+    expect(JSON.stringify(client.updates())).toContain("without its details");
+  }, TIMEOUT);
+
+  test("keeps the session after a very long conversation and reseeds it", async () => {
+    const long = tunnelSse([ev("text_delta", { delta: "\u20ac\n".repeat(75_000) + "TAIL" }), ev("completed", { binding_state: "live" })]);
+    const { appliance, client, sessionId } = await session([long, long, errorTurn(409, "session_expired"), doneTurn]);
+    for (let i = 0; i < 3; i++) expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
+    const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body as any);
+    expect(posts.map((b) => b.constellation.handoff)).toEqual(["fresh", "resume", "resume", "transcript"]);
+    expect(new Set(posts.map((b) => b.constellation.tunnel_session_id)).size).toBe(1);
+    expect(posts[3].input[0].handoff_transcript).toEndWith("TAIL\n\n");
+    expect(posts[3].input[0].handoff_transcript.length).toBeGreaterThan(30_000);
   }, TIMEOUT);
 
   test("refuses plain HTTP to another machine without sending anything", async () => {

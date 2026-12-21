@@ -172,7 +172,9 @@ pub fn visibleText(alloc: Allocator, text: []const u8, max_bytes: usize, lines: 
                 '\n' => try w.writeAll(if (lines == .multi_line) "\u{240a}\n" else "\u{240a}"),
                 0...9, 11...31 => |c| try w.print("{u}", .{@as(u21, 0x2400) + c}),
                 0x7f => try w.writeAll("\u{2421}"),
-                0x80...0x9f, 0xad, 0x61c, 0x180e, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb, 0xe0000...0xe007f => |c| try w.print("<U+{X:0>4}>", .{c}),
+                // Controls, format characters, blanks other than space, and
+                // variation selectors.
+                0x80...0xa0, 0xad, 0x34f, 0x61c, 0x115f...0x1160, 0x1680, 0x17b4...0x17b5, 0x180b...0x180f, 0x2000...0x200f, 0x2028...0x202f, 0x205f...0x206f, 0x2800, 0x3000, 0x3164, 0xfe00...0xfe0f, 0xfeff, 0xffa0, 0xfff9...0xfffb, 0x1d173...0x1d17a, 0xe0000...0xe0fff => |c| try w.print("<U+{X:0>4}>", .{c}),
                 else => try w.writeAll(text[i..][0..len]),
             }
         } else {
@@ -183,31 +185,45 @@ pub fn visibleText(alloc: Allocator, text: []const u8, max_bytes: usize, lines: 
     return out.toOwnedSlice();
 }
 
-const max_permission_summary_bytes: usize = 64 * 1024;
-const max_permission_target_bytes: usize = 8 * 1024;
-const max_permission_targets: usize = 200;
+/// The router denies a longer summary itself and never cuts one.
+pub const max_permission_summary_bytes: usize = 128 * 1024;
+const max_permission_target_bytes: usize = 64 * 1024;
+const max_permission_name_bytes: usize = 4 * 1024;
 
 /// Everything the user approves: the tool, the whole summary, and every
-/// target, with any cut stated.
+/// target. `error.PermissionTooLong` when it cannot all be shown; the caller
+/// must then deny.
 pub fn permissionDetails(alloc: Allocator, tool_name: []const u8, summary: []const u8, targets: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
-    const name = try visibleText(alloc, tool_name, 1024, .one_line);
+    if (tool_name.len > max_permission_name_bytes or summary.len > max_permission_summary_bytes) return error.PermissionTooLong;
+    for (targets) |target| if (target.len > max_permission_target_bytes) return error.PermissionTooLong;
+    const name = try visibleText(alloc, tool_name, max_permission_name_bytes, .one_line);
     defer alloc.free(name);
     const body = try visibleText(alloc, summary, max_permission_summary_bytes, .multi_line);
     defer alloc.free(body);
     try w.print("{s}\n{s}", .{ name, body });
     if (targets.len > 0) try w.writeAll("\n\nTargets:");
-    for (targets[0..@min(targets.len, max_permission_targets)]) |target| {
+    for (targets) |target| {
         const shown = try visibleText(alloc, target, max_permission_target_bytes, .one_line);
         defer alloc.free(shown);
         try w.print("\n- {s}", .{shown});
     }
-    if (targets.len > max_permission_targets) {
-        try w.print("\n[truncated: {d} more targets not shown]", .{targets.len - max_permission_targets});
-    }
     return out.toOwnedSlice();
+}
+
+const max_transcript_bytes: usize = 512 * 1024;
+/// JSON escaping can grow a transcript byte to six.
+const max_state_file_bytes: usize = 6 * max_transcript_bytes + 1024 * 1024;
+
+/// The last `max_bytes` of `text` or slightly fewer, starting on a whole
+/// character.
+fn utf8Tail(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var start = text.len - max_bytes;
+    while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
+    return text[start..];
 }
 
 pub const Binding = struct {
@@ -251,7 +267,7 @@ pub const SessionState = struct {
         const io = io_mod.getIo();
         var file = std.Io.Dir.openFileAbsolute(io, self.state_path, .{}) catch return;
         defer file.close(io);
-        const bytes = io_mod.readFileToEnd(self.alloc, &file, 256 * 1024) catch return;
+        const bytes = io_mod.readFileToEnd(self.alloc, &file, max_state_file_bytes) catch return;
         defer self.alloc.free(bytes);
         var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, bytes, .{}) catch return;
         defer parsed.deinit();
@@ -387,10 +403,8 @@ pub const SessionState = struct {
         self.transcript.appendSlice(self.alloc, ": ") catch {};
         self.transcript.appendSlice(self.alloc, text) catch {};
         self.transcript.appendSlice(self.alloc, "\n\n") catch {};
-        const cap: usize = 512 * 1024;
-        if (self.transcript.items.len > cap) {
-            const tail_start = self.transcript.items.len - cap / 2;
-            const trimmed = self.alloc.dupe(u8, self.transcript.items[tail_start..]) catch return;
+        if (self.transcript.items.len > max_transcript_bytes) {
+            const trimmed = self.alloc.dupe(u8, utf8Tail(self.transcript.items, max_transcript_bytes / 2)) catch return;
             self.transcript.clearRetainingCapacity();
             self.transcript.appendSlice(self.alloc, trimmed) catch {};
             self.alloc.free(trimmed);
@@ -401,9 +415,10 @@ pub const SessionState = struct {
         const cap: usize = 64 * 1024;
         const items = self.transcript.items;
         if (items.len <= cap) return alloc.dupe(u8, items);
-        const start = items.len - cap;
-        const nl = std.mem.findScalarPos(u8, items, start, '\n') orelse items.len;
-        return alloc.print("Continue this conversation. The transcript so far (older turns omitted):\n\n{s}", .{items[start + nl ..]});
+        const tail = utf8Tail(items, cap);
+        // Start on a line when one begins soon, so a long line is not lost.
+        const nl = std.mem.findScalar(u8, tail[0 .. tail.len / 4], '\n');
+        return alloc.print("Continue this conversation. The transcript so far (older turns omitted):\n\n{s}", .{if (nl) |i| tail[i + 1 ..] else tail});
     }
 };
 
@@ -714,6 +729,40 @@ const Runner = struct {
     }
 };
 
+/// The router rejects a longer free-text answer.
+const max_answer_bytes: usize = 64 * 1024;
+
+/// Denies the checkpoint a stream left open, if any. An open checkpoint
+/// blocks new turns until the router expires it. Best effort: when this
+/// fails, the next turn replaces the native session.
+fn denyOpenCheckpoint(alloc: Allocator, sent: transport.TurnRequest, runner: *Runner, status: ?std.http.Status) void {
+    const denied: transport.CheckpointAnswer = if (runner.terminal_kind == .checkpoint) .{
+        .checkpoint_id = runner.checkpoint_id orelse return,
+        .kind = if (std.mem.eql(u8, runner.checkpoint_kind orelse "", "question")) .question else .permission,
+        .decision = "deny",
+    } else if (sent.checkpoint_answer) |answer| denied: {
+        if (status == .ok) return;
+        break :denied .{ .checkpoint_id = answer.checkpoint_id, .kind = answer.kind, .decision = "deny" };
+    } else return;
+    var request = sent;
+    request.user_text = null;
+    request.handoff = .resumed;
+    request.handoff_transcript = null;
+    request.checkpoint_answer = denied;
+    request.hang_up_after_ms = deny_on_cancel_ms;
+    var unset = std.atomic.Value(bool).init(false);
+    var outcome: transport.StreamOutcome = .{};
+    defer outcome.deinit(alloc);
+    transport.streamTurn(alloc, request, &unset, runner, Runner.onEvent, &outcome) catch {};
+}
+
+/// Ends a cancelled turn, keeping what the user already saw for a reseed.
+fn cancelledOutcome(alloc: Allocator, state: *SessionState) TurnOutcome {
+    if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
+    state.save();
+    return .{ .cancelled = true, .assistant_text = state.assistant_text.toOwnedSlice(alloc) catch &.{} };
+}
+
 /// How long a cancelled turn waits for its denial to be accepted.
 const deny_on_cancel_ms: i64 = 2_000;
 
@@ -764,6 +813,10 @@ pub fn runTurn(
     } else |err| return err;
 
     state.assistant_text.clearRetainingCapacity();
+    // Taken before this turn's text, which is sent on its own.
+    const history = state.handoffText(alloc) catch return error.OutOfMemory;
+    defer alloc.free(history);
+    const reseed: transport.Handoff = if (history.len > 0) .transcript else .fresh;
     state.appendTranscript("user", user_text);
 
     const client_turn_id = newUuid(alloc) catch return error.OutOfMemory;
@@ -779,47 +832,20 @@ pub fn runTurn(
     defer runner.deinit();
 
     const has_binding = state.hasLiveBinding(runtime_id, model);
-    var handoff: transport.Handoff = if (has_binding) .resumed else if (state.transcript.items.len > user_text.len + 16) .transcript else .fresh;
+    var handoff: transport.Handoff = if (has_binding) .resumed else reseed;
     var reseeded = false;
     var pending_answer: ?transport.CheckpointAnswer = null;
 
     while (true) {
-        if (callbacks.cancel_flag.load(.seq_cst)) {
-            // An unanswered checkpoint would block new turns until it expires.
-            if (pending_answer) |answer| {
-                var denied = answer;
-                denied.decision = "deny";
-                denied.answer = null;
-                denied.selected = null;
-                var unset = std.atomic.Value(bool).init(false);
-                var outcome: transport.StreamOutcome = .{};
-                defer outcome.deinit(alloc);
-                transport.streamTurn(alloc, .{
-                    .model = model,
-                    .runtime_id = runtime_id,
-                    .tunnel_session_id = state.tunnel_session_id,
-                    .client_turn_id = client_turn_id,
-                    .handoff = .resumed,
-                    .checkpoint_answer = denied,
-                    .reasoning_effort = reasoning_effort,
-                    .hang_up_after_ms = deny_on_cancel_ms,
-                }, &unset, &runner, Runner.onEvent, &outcome) catch {};
-            }
-            state.save();
-            return .{ .cancelled = true, .assistant_text = state.assistant_text.toOwnedSlice(alloc) catch &.{} };
-        }
         runner.resetStream();
 
-        var handoff_text: ?[]u8 = null;
         if (handoff == .transcript) {
-            handoff_text = state.handoffText(alloc) catch null;
             const note = alloc.print("Switching to {s}; sending a bounded handoff transcript to {s}.", .{ runtime_id, model }) catch null;
             if (note) |n| {
                 defer alloc.free(n);
                 callbacks.on_notice(callbacks.ctx, n) catch {};
             }
         }
-        defer if (handoff_text) |t| alloc.free(t);
 
         const req: transport.TurnRequest = .{
             .model = model,
@@ -828,18 +854,19 @@ pub fn runTurn(
             .client_turn_id = client_turn_id,
             .user_text = if (pending_answer == null) user_text else null,
             .handoff = handoff,
-            .handoff_transcript = handoff_text,
+            .handoff_transcript = if (handoff == .transcript) history else null,
             .checkpoint_answer = pending_answer,
             .reasoning_effort = reasoning_effort,
         };
 
         var outcome: transport.StreamOutcome = .{};
         transport.streamTurn(alloc, req, callbacks.cancel_flag, &runner, Runner.onEvent, &outcome) catch |err| {
+            const status = outcome.http_status;
             outcome.deinit(alloc);
-            if (err == error.Cancelled) {
-                state.save();
-                return .{ .cancelled = true, .assistant_text = state.assistant_text.toOwnedSlice(alloc) catch &.{} };
-            }
+            denyOpenCheckpoint(alloc, req, &runner, status);
+            // The cancel can surface as any error on the closed socket.
+            if (err == error.Cancelled or callbacks.cancel_flag.load(.seq_cst)) return cancelledOutcome(alloc, state);
+            state.save();
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.InvalidTunnelRequest) return error.InvalidTunnelRequest;
             if (err == error.MissingConstellationApiKey) return error.MissingConstellationApiKey;
@@ -861,7 +888,17 @@ pub fn runTurn(
                 outcome.deinit(alloc);
                 continue;
             }
+            // Left by a turn that ended without an answer, such as a crash.
+            // Only that turn may answer it, so replace the native session.
+            if (std.mem.eql(u8, code, "checkpoint_outstanding") and !reseeded and pending_answer == null) {
+                reseeded = true;
+                handoff = reseed;
+                callbacks.on_notice(callbacks.ctx, "An earlier turn left a prompt unanswered. It was not approved. Starting a new native session from the transcript.") catch {};
+                outcome.deinit(alloc);
+                continue;
+            }
             noticeFailure(alloc, callbacks, code, message);
+            denyOpenCheckpoint(alloc, req, &runner, outcome.http_status);
             outcome.deinit(alloc);
             state.save();
             return error.TunnelFailed;
@@ -901,10 +938,10 @@ pub fn runTurn(
                 };
                 const cp_kind = runner.checkpoint_kind orelse "permission";
                 const is_question = std.mem.eql(u8, cp_kind, "question");
-                // A turn cancelled before its prompt appears is denied above.
+                handoff = .resumed;
                 if (callbacks.cancel_flag.load(.seq_cst)) {
-                    pending_answer = try runner.checkpointAnswer(cp_id, is_question, "deny");
-                    continue;
+                    denyOpenCheckpoint(alloc, req, &runner, null);
+                    return cancelledOutcome(alloc, state);
                 }
                 // A prompt that cannot be shown is a denial, never an open
                 // checkpoint.
@@ -913,7 +950,16 @@ pub fn runTurn(
                     const answer = callbacks.request_question(callbacks.ctx, alloc, runner.pending_question_prompt orelse "", options) catch .declined;
                     runner.answer.deinit(alloc);
                     runner.answer = answer;
+                    if (answer == .text and answer.text.len > max_answer_bytes) {
+                        callbacks.on_notice(callbacks.ctx, "The answer is longer than 64 KiB, so the question was declined.") catch {};
+                        runner.answer.deinit(alloc);
+                        runner.answer = .declined;
+                    }
                     pending_answer = try runner.checkpointAnswer(cp_id, true, null);
+                } else if (runner.pending_permission_summary == null) {
+                    // The request itself was missing or too large to read.
+                    callbacks.on_notice(callbacks.ctx, "A permission request arrived without its details, so it was denied.") catch {};
+                    pending_answer = try runner.checkpointAnswer(cp_id, false, "deny");
                 } else {
                     const allowed = callbacks.request_permission(
                         callbacks.ctx,
@@ -928,6 +974,10 @@ pub fn runTurn(
                     state.rememberBinding(runtime_id, model, rsid, "live") catch {};
                 }
                 state.save();
+                if (callbacks.cancel_flag.load(.seq_cst)) {
+                    denyOpenCheckpoint(alloc, req, &runner, null);
+                    return cancelledOutcome(alloc, state);
+                }
                 continue;
             },
             .failed => {
@@ -980,6 +1030,49 @@ test "permission details show everything and state cuts" {
     const cut = try visibleText(alloc, "abcd\u{e9}f", 5, .one_line);
     defer alloc.free(cut);
     try std.testing.expectEqualStrings("abcd [truncated: 3 more bytes not shown]", cut);
+}
+
+test "permission details refuse what cannot be shown whole" {
+    const alloc = std.testing.allocator;
+    const long = try alloc.alloc(u8, max_permission_summary_bytes + 1);
+    defer alloc.free(long);
+    @memset(long, 'x');
+    try std.testing.expectError(error.PermissionTooLong, permissionDetails(alloc, "Write", long, &.{}));
+    try std.testing.expectError(error.PermissionTooLong, permissionDetails(alloc, "Write", "ok", &.{long}));
+    const whole = try permissionDetails(alloc, "Write", long[1..], &.{});
+    defer alloc.free(whole);
+    try std.testing.expect(std.mem.find(u8, whole, "truncated") == null);
+    const hidden = try visibleText(alloc, "/a\u{3164}\u{fe0f}\u{e0100}\u{a0}", 100, .one_line);
+    defer alloc.free(hidden);
+    try std.testing.expectEqualStrings("/a<U+3164><U+FE0F><U+E0100><U+00A0>", hidden);
+}
+
+test "a long transcript hands off its recent tail in whole characters" {
+    const alloc = std.testing.allocator;
+    var state: SessionState = .{ .alloc = alloc, .state_path = try alloc.dupe(u8, "/x"), .tunnel_session_id = try alloc.dupe(u8, "t") };
+    defer state.deinit();
+    const lines = try alloc.alloc(u8, 200 * 1024);
+    defer alloc.free(lines);
+    @memset(lines, 'a');
+    var i: usize = 99;
+    while (i < lines.len) : (i += 100) lines[i] = '\n';
+    state.appendTranscript("user", lines);
+    state.appendTranscript("assistant", "LAST");
+    const by_line = try state.handoffText(alloc);
+    defer alloc.free(by_line);
+    try std.testing.expect(std.mem.endsWith(u8, by_line, "assistant: LAST\n\n"));
+    try std.testing.expect(by_line.len > 63 * 1024 and by_line.len < 65 * 1024);
+
+    // One line of three-byte characters, long enough to be trimmed too.
+    const wide = try alloc.alloc(u8, 3 * 200 * 1024);
+    defer alloc.free(wide);
+    for (0..wide.len / 3) |n| @memcpy(wide[n * 3 ..][0..3], "\u{20ac}");
+    state.appendTranscript("user", wide);
+    try std.testing.expect(state.transcript.items.len <= max_transcript_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(state.transcript.items));
+    const by_char = try state.handoffText(alloc);
+    defer alloc.free(by_char);
+    try std.testing.expect(by_char.len > 60 * 1024 and std.unicode.utf8ValidateSlice(by_char));
 }
 
 test "runtime selection parses aliases and off" {

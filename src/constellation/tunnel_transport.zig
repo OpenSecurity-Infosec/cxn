@@ -432,7 +432,7 @@ pub fn streamTurn(
     };
     const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
-        .raw = .fromMilliseconds(connect_timeout_ms),
+        .raw = .fromMilliseconds(@min(connect_timeout_ms, req.hang_up_after_ms orelse connect_timeout_ms)),
     });
     var opened = try gateway_client.runBoundedHttpOperation(
         OpenedRequest,
@@ -462,10 +462,11 @@ pub fn streamTurn(
 
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [8192]u8 = undefined;
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    // A cancel closes the socket, which fails the write it interrupts.
+    var body_writer = http_request.sendBodyUnflushed(&send_buffer) catch |err| return watch.failure(err);
+    body_writer.writer.writeAll(payload) catch |err| return watch.failure(err);
+    body_writer.end() catch |err| return watch.failure(err);
+    if (http_request.connection) |connection| connection.flush() catch |err| return watch.failure(err);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     var head_buffer: [16 * 1024]u8 = undefined;
@@ -479,7 +480,7 @@ pub fn streamTurn(
     if (response.head.status != .ok) {
         const body = reader.allocRemaining(alloc, .limited(1 << 20)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "Constellation Router error response exceeded the local limit"),
-            else => return err,
+            else => return watch.failure(err),
         };
         defer alloc.free(body);
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch null;

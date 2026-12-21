@@ -1,6 +1,7 @@
 # Raw tunnel mode — design (Phase 1, v2)
 
-Status: investigation and design only. No code in this document is shipped.
+Status: design, with a working `cxn` client on the design branch. Section
+13 lists what is implemented and what is not live yet.
 v2 revises v1 to match operator decisions D3 and D4 in the router's
 `docs/cxn-router/CREDENTIAL-BROKER-PLAN.md` (branch
 `feat/credential-broker`). The headline change is D4: the vendor
@@ -537,7 +538,7 @@ as a blanket pre-approval. (Former open question 5, settled here:)
   client question flow where the client supports it, otherwise the
   TUI prompt); the answer returns as
   `{checkpoint_id, kind: "question", answer: <string>}` or
-  `{..., options: [<id>...]}` for choice questions. Free text is
+  `{..., selected: [<id>]}` for choice questions. Free text is
   forwarded verbatim; `cxn` adds no framing.
 - **Timeouts and cancel.** A checkpoint the user never answers ends
   when the router expires the native session prompt (router-side
@@ -576,9 +577,9 @@ former open question 12 settled): the active selection
 `"<runtime>:<model>" → {runtime_session_id?, state:
 live|completed|unknown}`, the display transcript (user turns
 verbatim, assistant text, reasoning as displayed, tool activity,
-permission/question outcomes, notices, usage totals), and any
-outstanding checkpoint `{checkpoint_id, kind}` so a `cxn` restart
-mid-checkpoint can re-render the prompt and still answer it.
+permission/question outcomes, notices, usage totals). It does not hold
+an open checkpoint: only the turn that opened one may answer it, so
+after a crash the next turn replaces the native session (section 8.6).
 
 The router holds the live native session per binding: the vendor
 process/thread, its native memory, its seat and credential digest,
@@ -711,15 +712,14 @@ section 8.6; fail closed, never silently drop or rewrite):
   (only when `handoff` is `transcript`; text capped router-side at
   128 KiB, excess rejected, not truncated);
   (c) empty (`[]`) when `checkpoint_answer` is present.
-  Images/attachments ride inside the user item in the existing
-  Responses content-part shapes, subject to the offer's
-  `image_input` attestation.
+  Images are not supported by the native agent yet; `cxn` says so and
+  sends the text only.
 - `reasoning.effort` MAY be present when the user selected an
   effort; the router forwards it to the runtime's supported knob or
   ignores it if the runtime has none. Unknown effort values are
   ignored, not rejected.
-- `max_output_tokens` MAY be present; the router passes it through
-  where the runtime supports an equivalent, else ignores it.
+- No other top-level field is allowed. The native agent rejects unknown
+  fields, including `max_output_tokens`, and accepts only string content.
 - Checkpoint-answer requests MUST carry
   `"checkpoint_answer": {"checkpoint_id": "<id>", "kind":
   "permission"|"question", ...}` inside `constellation` (section 8.4),
@@ -798,12 +798,15 @@ any new user turn:
 A question with `options` is answered with `selected`, and one whose
 `options` is null with `answer`. `decision: "deny"` declines a question.
 Several questions arrive as consecutive checkpoints. When the user cancels
-the turn at a prompt, `cxn` sends `decision: "deny"` and then disconnects,
-so no checkpoint is left open.
+the turn at a prompt, or cancels or loses the connection while an answer is
+being delivered, `cxn` sends `decision: "deny"` and disconnects. It waits up
+to 2 seconds for each of connecting and the response. If the denial cannot be
+delivered, the next turn gets `checkpoint_outstanding` and recovers as in
+section 8.6. A free-text answer over 64 KiB is declined with a notice.
 
 A permission prompt shows the whole `summary` and every `targets` entry.
-Control characters and invisible characters are made visible, and any cut
-is stated.
+Control characters and invisible characters are made visible. A request too
+long to show whole is denied with a notice; it is never cut and then offered.
 
 Router rules: an answer naming an unknown/finished checkpoint is
 `unknown_checkpoint` (400). A new user turn while a checkpoint is
@@ -857,7 +860,7 @@ per R4.6 at render); `code` is the stable machine token.
 | `queue_timeout` | 503 | yes | The turn waited too long for capacity. Same handling as `capacity_exhausted`. |
 | `login_required` | 401 | no | No usable vendor login on the appliance (D3). `cxn` shows the router message and points to the web-app login flow; offers no credential prompt. |
 | `session_expired` | 409 | yes, once | Binding's native session is gone (restart/expiry). `cxn` retries once with `handoff: "transcript"` (section 7.3). |
-| `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. `cxn` re-renders the outstanding checkpoint. |
+| `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. `cxn` says the prompt was not approved and retries once with `handoff: "transcript"`, which replaces the native session. |
 | `unknown_checkpoint` | 400 | no | Answer names no open checkpoint. `cxn` shows the failure; the turn is ended visibly. |
 | `invalid_tunnel_request` | 400 | no | Envelope/field violation (section 8.3), alias model, instructions/tools present, oversize handoff. `cxn` shows code + message; this is a client bug, never auto-retried. |
 | `runtime_unavailable` | 502 | yes | Vendor binary missing/crashed on the appliance, or native session launch failed before output. `cxn` may offer manual retry; never auto-retries a turn that produced output. |
@@ -907,9 +910,9 @@ event sink. Fuzz target for the event parser (R3.2;
 time; worst case +1, see step 5). Delta: **+0 (worst +1).**
 
 **Step 3 — Session sidecar, resume, and switch handoff.**
-Downstream-owned `~/.fx/sessions/<id>/tunnel.json` (former question
+Downstream-owned `~/.fx/tunnel-sessions/<sha256>.json` (former question
 12, settled: no `session_codec.zig` change): selection, bindings
-map, outstanding checkpoint, display transcript needed for handoff
+map, display transcript needed for handoff
 rendering. Written via temp-file + atomic rename (R3.4), versioned
 (`{"version": 1, ...}`, unreadable-newer opened read-only per
 R3.5). Handoff renderer (64 KiB budget, section 7.3) and the
@@ -972,8 +975,7 @@ Unit (`zig build test-constellation`, in the new downstream files):
    event fails visibly; checkpoint terminal carries its id/kind;
    usage nulls preserved, never fabricated.
 4. Sidecar: round-trip, atomic-rename failure leaves prior file
-   intact, newer-version file opened read-only, outstanding
-   checkpoint restored after simulated restart.
+   intact, newer-version file opened read-only.
 5. Handoff renderer: budget enforcement, newest-first retention,
    tool lines summarised without raw output, switch notice emitted.
 6. Fuzz: `std.testing.fuzz` target over tunnel SSE/event parsing
@@ -1044,7 +1046,7 @@ Concrete proposals for the four questions left to this design:
    question surface and the ACP client question flow in relay form;
    no new surface is invented.
 12. **Binding storage.** Downstream sidecar
-   `~/.fx/sessions/<id>/tunnel.json` owned by
+   `~/.fx/tunnel-sessions/<sha256>.json` owned by
    `src/constellation/tunnel.zig` (step 3, section 9), avoiding any
    `session_codec.zig` change and its patch-surface cost.
 5. **Permission relay shape.** Section 8.4 `checkpoint_answer`
@@ -1080,8 +1082,7 @@ Remaining open questions:
 
 ## 12. Non-goals for Phase 1
 
-- No code, no router changes, no PR from this phase. This document
-  is the deliverable.
+- No router changes from this branch.
 - No client-side tool execution, parking, or tool-schema sending in
   tunnel mode, under any configuration (D4).
 - No Antigravity/Codex-direct/SuperGrok/Cursor/Zen tunnel offers
@@ -1110,7 +1111,9 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
   `elicitation/create` where the client supports form elicitation
   (declined otherwise),
   `session_expired` one-time transcript reseed, sidecar state at
-  `~/.fx/tunnel-sessions/`.
+  `~/.fx/tunnel-sessions/`. Each turn's prompt and answer text is also
+  saved in the normal session, so `session/load` works after a restart.
+  Tool activity is not saved there.
 - Live T3 wiring on the operator machine: three ACP-registry
   instances (`cxn-opus`, `cxn-astra`, `cxn-ember`) launching
   `~/.t3/bin/cxn-tunnel-*` with `iconUrl` set to the provider logo

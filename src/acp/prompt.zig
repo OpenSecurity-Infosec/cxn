@@ -2869,10 +2869,15 @@ const TunnelAcpBridge = struct {
             if (session.cancel_flag.load(.seq_cst)) return error.Cancelled;
         }
         self.permission_counter += 1;
-        const details = try constellation_tunnel.permissionDetails(alloc, tool_name, summary, targets);
+        const details = constellation_tunnel.permissionDetails(alloc, tool_name, summary, targets) catch |err| {
+            if (err == error.PermissionTooLong) self.acp.sendNotice("A permission request was too long to show in full, so it was denied.") catch {};
+            return err;
+        };
         defer alloc.free(details);
-        const title = try constellation_tunnel.visibleText(alloc, if (summary.len > 0) summary else tool_name, 64 * 1024, .one_line);
+        const title = try constellation_tunnel.visibleText(alloc, if (summary.len > 0) summary else tool_name, constellation_tunnel.max_permission_summary_bytes, .one_line);
         defer alloc.free(title);
+        const name = try constellation_tunnel.visibleText(alloc, tool_name, constellation_tunnel.max_permission_summary_bytes, .one_line);
+        defer alloc.free(name);
         var params: std.Io.Writer.Allocating = .init(alloc);
         defer params.deinit();
         try params.writer.writeAll("{\"sessionId\":");
@@ -2882,7 +2887,7 @@ const TunnelAcpBridge = struct {
         defer alloc.free(tool_call_id);
         try jsonrpc.writeJsonStr(tool_call_id, &params.writer);
         try params.writer.writeAll(",\"name\":");
-        try jsonrpc.writeJsonStr(tool_name, &params.writer);
+        try jsonrpc.writeJsonStr(name, &params.writer);
         try params.writer.writeAll(",\"title\":");
         try jsonrpc.writeJsonStr(title, &params.writer);
         try params.writer.writeAll(",\"kind\":\"other\",\"status\":\"pending\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
@@ -2980,6 +2985,15 @@ const TunnelAcpBridge = struct {
     }
 };
 
+fn saveTunnelTurn(ctx: *AcpContext, turn: HistoryTurn) void {
+    propagateHistoryTurn(ctx, turn) catch |err| {
+        debug_trace.logf("session", "event=tunnel_turn_save_failed err={s}", .{@errorName(err)});
+        ctx.sendNotice("This turn could not be saved. It will be missing if the session is loaded again.") catch {};
+        return;
+    };
+    sessions.sendActiveSessionInfoUpdate(ctx.state, ctx.alloc) catch {};
+}
+
 fn handleTunnelPrompt(
     ctx: *AcpContext,
     session: *server.ActiveSessionState,
@@ -3009,6 +3023,12 @@ fn handleTunnelPrompt(
         .cancel_flag = &session.cancel_flag,
     };
     const effort_label = session.effort.label();
+    // The saved session is what lets a client load this conversation after
+    // cxn restarts, so the prompt reaches it before the turn runs.
+    const user_text = try alloc.dupe(u8, prompt_input.text);
+    defer alloc.free(user_text);
+    const user: types.UserTurn = .{ .text = user_text };
+    appendTurnPiece(ctx, .{ .user = user, .execution = .{} }) catch {};
     var outcome = constellation_tunnel.runTurn(
         alloc,
         &tunnel_state,
@@ -3025,9 +3045,19 @@ fn handleTunnelPrompt(
             else => "Tunnel turn failed.",
         };
         ctx.sendNotice(message) catch {};
+        const partial = tunnel_state.assistant_text.items;
+        saveTunnelTurn(ctx, .{ .interrupted = .{
+            .user = user,
+            .assistant = if (partial.len > 0) partial else null,
+            .terminal_reason = .failed,
+        } });
         return .{ .stop_reason = .refused };
     };
     defer outcome.deinit(alloc);
+    saveTunnelTurn(ctx, if (outcome.cancelled) .{ .interrupted = .{
+        .user = user,
+        .assistant = if (outcome.assistant_text.len > 0) outcome.assistant_text else null,
+    } } else .{ .assistant = .{ .user = user, .assistant = outcome.assistant_text } });
     return .{ .stop_reason = if (outcome.cancelled) .cancelled else .end_turn };
 }
 
