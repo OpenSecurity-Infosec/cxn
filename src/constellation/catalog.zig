@@ -128,6 +128,7 @@ fn fetchLiveCatalog(
     }
     signaling.setRouterSupportsBodySignaling(response.supports_signaling_v1);
     signaling.setRouterSupportsRefusalCodes(response.supports_refusal_codes_v1);
+    tunnel.setRouterSupportsTunnel(response.supports_raw_tunnel_v1);
 
     const catalog = parseCatalog(alloc, response.body) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -221,6 +222,7 @@ const FetchResponse = struct {
     body: []u8,
     supports_signaling_v1: bool = false,
     supports_refusal_codes_v1: bool = false,
+    supports_raw_tunnel_v1: bool = false,
 
     pub fn deinit(self: *FetchResponse, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.body);
@@ -266,6 +268,7 @@ const FetchOperation = struct {
         var response = try http_request.receiveHead(&head_buffer);
         var supports_signaling_v1 = false;
         var supports_refusal_codes_v1 = false;
+        var supports_raw_tunnel_v1 = false;
         var header_it = response.head.iterateHeaders();
         while (header_it.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "x-constellation-capabilities")) {
@@ -273,9 +276,7 @@ const FetchOperation = struct {
                     supports_signaling_v1 = true;
                 }
                 if (std.ascii.findIgnoreCase(header.value, "raw-tunnel-v1") != null) {
-                    tunnel.setRouterSupportsTunnel(true);
-                } else {
-                    tunnel.setRouterSupportsTunnel(false);
+                    supports_raw_tunnel_v1 = true;
                 }
                 if (std.ascii.findIgnoreCase(header.value, "refusal-codes-v1") != null) {
                     supports_refusal_codes_v1 = true;
@@ -294,6 +295,7 @@ const FetchOperation = struct {
             .body = body,
             .supports_signaling_v1 = supports_signaling_v1,
             .supports_refusal_codes_v1 = supports_refusal_codes_v1,
+            .supports_raw_tunnel_v1 = supports_raw_tunnel_v1,
         };
     }
 };
@@ -305,6 +307,15 @@ pub fn parseCatalog(
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
     defer parsed.deinit();
     return parseCatalogValue(alloc, parsed.value);
+}
+
+/// The native runtime that serves a catalog entry, when it has one.
+fn tunnelRuntimeId(entry: std.json.ObjectMap) ?[]const u8 {
+    const flag = entry.get("tunnel") orelse return null;
+    if (flag != .bool or !flag.bool) return null;
+    const id = entry.get("runtime") orelse return null;
+    if (id != .string or !tunnel.isValidRuntimeId(id.string)) return null;
+    return id.string;
 }
 
 fn parseCatalogValue(
@@ -320,6 +331,10 @@ fn parseCatalogValue(
 
     var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
     errdefer model_catalog.freeModelCatalog(alloc, &catalog);
+    // In raw tunnel mode the catalog is the models the selected runtime serves.
+    const tunnel_selected = tunnel.isTunnelSelected();
+    var offers: std.ArrayList(tunnel.Offer) = .empty;
+    defer offers.deinit(alloc);
 
     for (data_value.array.items) |value| {
         if (value != .object) return error.InvalidConstellationModelCatalog;
@@ -328,6 +343,11 @@ fn parseCatalogValue(
         if (id_val != .string) return error.InvalidConstellationModelCatalog;
         try validateModelId(id_val.string);
         if (containsIdIgnoreCase(catalog.items, id_val.string)) continue;
+        if (tunnel_selected) {
+            const runtime_id = tunnelRuntimeId(obj) orelse continue;
+            if (!tunnel.isRuntimeSelected(runtime_id)) continue;
+            try offers.append(alloc, .{ .model = id_val.string, .runtime_id = runtime_id });
+        }
 
         const id = try alloc.dupe(u8, id_val.string);
         errdefer alloc.free(id);
@@ -362,18 +382,7 @@ fn parseCatalogValue(
             .max_tokens = max_tokens,
         });
     }
-    // Raw tunnel mode offers exactly the v1 allowlist models.
-    if (tunnel.isTunnelSelected()) {
-        var i: usize = 0;
-        while (i < catalog.items.len) {
-            if (tunnel.lookupOffer(catalog.items[i].id) == null) {
-                const removed = catalog.swapRemove(i);
-                model_catalog.freeModelCatalogEntry(alloc, removed);
-            } else {
-                i += 1;
-            }
-        }
-    }
+    if (tunnel_selected) try tunnel.setOffers(offers.items);
     return catalog;
 }
 

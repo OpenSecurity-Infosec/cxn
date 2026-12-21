@@ -2210,8 +2210,8 @@ pub fn writeModelConfigOption(
     current: []const u8,
     catalog: ?[]const model_catalog.ModelCatalogEntry,
 ) !void {
-    // Downstream hook (cxn): in raw tunnel mode only the tunnel
-    // allowlist models are offered, and an alias default (e.g.
+    // Downstream hook (cxn): in raw tunnel mode only the router's
+    // tunnel models are offered, and an alias default (e.g.
     // constellation/auto) is replaced by the first offer.
     const tunnel_mod = @import("../constellation/tunnel.zig");
     const tunnel_selected = tunnel_mod.isTunnelSelected();

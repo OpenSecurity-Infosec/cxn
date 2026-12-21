@@ -1275,7 +1275,9 @@ pub fn handlePrompt(
     // A tunnel process never falls back to the harness loop, for example
     // when a saved session still names a model that left the allowlist.
     if (constellation_tunnel.isTunnelSelected()) {
-        ctx.sendNotice("Tunnel mode refused: this session's model is not available through the selected tunnel runtime. Choose a listed tunnel model or start a new session.") catch {};
+        const gate = try constellation_tunnel.gateRefusal(alloc);
+        defer if (gate) |message| alloc.free(message);
+        ctx.sendNotice(gate orelse "Tunnel mode refused: this session's model is not available through the selected tunnel runtime. Choose a listed tunnel model or start a new session.") catch {};
         return .{ .stop_reason = .refused };
     }
 
@@ -3048,7 +3050,7 @@ fn handleTunnelPrompt(
         alloc,
         &tunnel_state,
         offer,
-        constellation_tunnel.normalizeTunnelModel(session.model),
+        offer.model,
         prompt_input.text,
         effort_label,
         &callbacks,

@@ -318,10 +318,12 @@ following the `fx-cli-shape` skill):
 - TUI: `/tunnel <runtime|off>` slash command, switching between
   turns of the same session (section 7).
 
-Values are router runtime ids: `off` (default, today's harness
-behavior), `claude-code`, `codex`, and `muse-code`. There is no
-`auto`/`antigravity` value in v1: workflow aliases and `auto` are
-rejected in tunnel mode (settled, former open question 9), and
+Values are `off` (default, today's harness behavior), a runtime id from
+the router's catalog such as `claude-code`, that id's family (`claude`),
+or `auto` for every runtime the router offers. `cxn` has no list of
+runtimes or tunnel models of its own: each model's `tunnel` and `runtime`
+fields decide. Workflow aliases such as `constellation/auto` are rejected
+as tunnel models (settled, former open question 9), and
 Antigravity is omitted until the router runs the real `agy` binary
 (settled, former open question 1). Runtime rollout
 order is Claude Code first (its real binary is already in the router
@@ -577,9 +579,9 @@ former open question 12 settled): the active selection
 `"<runtime>:<model>" → {runtime_session_id?, state:
 live|completed|unknown}`, the display transcript (user turns
 verbatim, assistant text, reasoning as displayed, tool activity,
-permission/question outcomes, notices, usage totals). It does not hold
-an open checkpoint: only the turn that opened one may answer it, so
-after a crash the next turn replaces the native session (section 8.6).
+permission/question outcomes, notices, usage totals), and the id of the
+turn that opened the last checkpoint. Only that turn may answer it, so the
+id lets `cxn` show and answer the prompt after a restart (section 8.6).
 
 The router holds the live native session per binding: the vendor
 process/thread, its native memory, its seat and credential digest,
@@ -860,7 +862,7 @@ per R4.6 at render); `code` is the stable machine token.
 | `queue_timeout` | 503 | yes | The turn waited too long for capacity. Same handling as `capacity_exhausted`. |
 | `login_required` | 401 | no | No usable vendor login on the appliance (D3). `cxn` shows the router message and points to the web-app login flow; offers no credential prompt. |
 | `session_expired` | 409 | yes, once | Binding's native session is gone (restart/expiry). `cxn` retries once with `handoff: "transcript"` (section 7.3). |
-| `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. `cxn` says the prompt was not approved and retries once with `handoff: "transcript"`, which replaces the native session. |
+| `checkpoint_outstanding` | 409 | no | New turn attempted while a permission/question checkpoint is open. The body carries that checkpoint and its permission or question. `cxn` shows it again, answers it under the turn id it saved, lets that turn finish, then sends the new message. Without a saved turn id, or when the answer is rejected, it says the prompt was not approved and reseeds with `handoff: "transcript"`. |
 | `unknown_checkpoint` | 400 | no | Answer names no open checkpoint. `cxn` shows the failure; the turn is ended visibly. |
 | `invalid_tunnel_request` | 400 | no | Envelope/field violation (section 8.3), alias model, instructions/tools present, oversize handoff. `cxn` shows code + message; this is a client bug, never auto-retried. |
 | `runtime_unavailable` | 502 | yes | Vendor binary missing/crashed on the appliance, or native session launch failed before output. `cxn` may offer manual retry; never auto-retries a turn that produced output. |
@@ -1099,12 +1101,11 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
 `src/constellation/tunnel_transport.zig`,
 `tests/e2e/cxn-raw-tunnel.test.ts`):
 
-- Selection: `--tunnel <runtime>` / `CXN_TUNNEL` / `FX_MODEL` pinning;
-  three-model allowlist (`anthropic/claude-opus-5-6` →
-  `claude-code`; `gpt-6.3-astra`, `muse-ember-1.1` → `muse-code`).
+- Selection: `--tunnel <runtime>` / `CXN_TUNNEL`, with `FX_MODEL` to pin a
+  model. The offered models are the catalog entries with `"tunnel": true`
+  whose `runtime` matches the selection.
 - Gate: HTTPS, or plain HTTP to loopback, plus the `raw-tunnel-v1`
-  catalog capability; catalog and ACP model options filtered to the
-  allowlist. A session on any other model is refused.
+  catalog capability. A session on any other model is refused.
 - Transport/runner: section 8.3 serializer (never instructions or
   tools), section 8.4 SSE reduction, permission checkpoint via ACP
   `session/request_permission`, question checkpoint via direct

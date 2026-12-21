@@ -490,6 +490,15 @@ pub fn streamTurn(
                 if (objField(p.value.object, "error")) |err_obj| {
                     if (strField(err_obj, "code")) |code| outcome.error_code = try alloc.dupe(u8, code);
                     if (strField(err_obj, "message")) |message| outcome.error_message = try alloc.dupe(u8, message);
+                    if (err_obj.contains("checkpoint")) {
+                        // `checkpoint_outstanding` carries the open prompt in
+                        // the same shape as the events that first showed it.
+                        const detail = try std.json.Stringify.valueAlloc(alloc, p.value.object.get("error").?, .{});
+                        defer alloc.free(detail);
+                        if (err_obj.contains("permission")) try dispatchEvent(alloc, "constellation.permission_request", detail, ctx, cb);
+                        if (err_obj.contains("question")) try dispatchEvent(alloc, "constellation.user_question", detail, ctx, cb);
+                        try dispatchEvent(alloc, "constellation.checkpoint", detail, ctx, cb);
+                    }
                 }
             }
         }

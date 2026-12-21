@@ -39,7 +39,7 @@ function errorTurn(status: number, code: string): Turn {
   return () => new Response(JSON.stringify({ error: { code, message: "server text" } }), { status, headers: { "content-type": "application/json" } });
 }
 
-function startFakeAppliance(turns: Turn[], options: { tunnelCapability?: boolean } = {}) {
+function startFakeAppliance(turns: Turn[], options: { tunnelCapability?: boolean; models?: unknown[] } = {}) {
   const requests: RecordedRequest[] = [];
   let turnIndex = 0;
   const server = Bun.serve({
@@ -55,7 +55,7 @@ function startFakeAppliance(turns: Turn[], options: { tunnelCapability?: boolean
       const body = text ? (JSON.parse(text) as Record<string, unknown>) : null;
       requests.push({ method: req.method, path: url.pathname, headers, body });
       if (req.method === "GET" && url.pathname === "/api/v1/models") {
-        return new Response(JSON.stringify({ object: "list", data: TUNNEL_MODELS }), {
+        return new Response(JSON.stringify({ object: "list", data: options.models ?? TUNNEL_MODELS }), {
           status: 200,
           headers: {
             "content-type": "application/json",
@@ -167,8 +167,14 @@ class AcpClient {
     return this.notifications.filter((n) => n.method === "session/update").map((n) => n.params.update);
   }
 
+  async kill(): Promise<void> {
+    const gone = new Promise((done) => this.proc.once("exit", done));
+    this.proc.kill("SIGKILL");
+    await gone;
+  }
+
   async close(): Promise<number | null> {
-    if (this.proc.exitCode !== null) return this.proc.exitCode;
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) return this.proc.exitCode;
     this.proc.stdin?.end();
     return new Promise((resolvePromise) => {
       const timer = setTimeout(() => this.proc.kill("SIGKILL"), 5_000);
@@ -228,7 +234,7 @@ async function startTunnelSession(appliance: ReturnType<typeof startFakeApplianc
 }
 
 describe("cxn raw tunnel mode", () => {
-  test("offers only the three tunnel models and sends an unaltered turn with no instructions or tools", async () => {
+  test("offers only the selected runtime's models and sends an unaltered turn with no instructions or tools", async () => {
     const { homeDir, workDir } = makeTempEnv();
     const appliance = startFakeAppliance([
       tunnelSse([
@@ -246,7 +252,7 @@ describe("cxn raw tunnel mode", () => {
     const { client, sessionId, newResp } = await startTunnelSession(appliance, homeDir, workDir);
 
     const modelOpt = newResp.result.configOptions.find((opt: any) => opt.id === "model");
-    expect(modelOpt.options.map((o: any) => o.value)).toEqual(["anthropic/claude-opus-5-6", "gpt-6.3-astra", "muse-ember-1.1"]);
+    expect(modelOpt.options.map((o: any) => o.value)).toEqual(["anthropic/claude-opus-5-6"]);
 
     const promptResp = await client.request("session/prompt", {
       sessionId,
@@ -525,7 +531,7 @@ describe("cxn raw tunnel mode", () => {
   test("a failed turn and a forked session keep the conversation for the handoff", async () => {
     const { homeDir, workDir } = makeTempEnv();
     const failing = tunnelSse([ev("text_delta", { delta: "changed a.zig" }), ev("failed", { error: { code: "runtime_failed", message: "x" } })]);
-    const appliance = startFakeAppliance([failing, doneTurn, doneTurn]);
+    const appliance = startFakeAppliance([failing, errorTurn(409, "session_expired"), doneTurn, doneTurn]);
     cleanupRouters.push(appliance.stop);
     const first = await startTunnelSession(appliance, homeDir, workDir);
     expect((await first.client.request("session/prompt", prompt(first.sessionId, "refactor"))).result.stopReason).toBe("refused");
@@ -541,8 +547,66 @@ describe("cxn raw tunnel mode", () => {
     expect((await second.client.request("session/prompt", prompt(forkedId, "in the fork"))).result.stopReason).toBe("end_turn");
     const inputs = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body!.input as any[]);
     const failed = "user: refactor\n\nassistant: changed a.zig\n\n";
-    expect(inputs[1][0].handoff_transcript).toBe(failed);
-    expect(inputs[2][0].handoff_transcript).toBe(failed + "user: go on\n\nassistant: done\n\n");
+    expect(inputs[2][0].handoff_transcript).toBe(failed);
+    expect(inputs[3][0].handoff_transcript).toBe(failed + "user: go on\n\nassistant: done\n\n");
+  }, TIMEOUT);
+
+  test("serves a runtime it has never heard of from the router's catalog", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const appliance = startFakeAppliance([doneTurn, doneTurn], {
+      models: [...TUNNEL_MODELS, { id: "vendor/new-1", tunnel: true, runtime: "new-runtime" }, { id: "bad/id", tunnel: true, runtime: "a\r\nb" }, { id: "off/one", tunnel: false, runtime: "new-runtime" }],
+    });
+    cleanupRouters.push(appliance.stop);
+    for (const [selection, models] of [["new-runtime", 1], ["auto", 4]] as const) {
+      const client = new AcpClient(workDir, cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: appliance.baseUrl, CXN_API_KEY: "tunnel-test-key", CXN_TUNNEL: selection, FX_MODEL: "vendor/new-1" }));
+      cleanupClients.push(client);
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: workDir, mcpServers: [] });
+      expect(created.result.configOptions.find((o: any) => o.id === "model").options).toHaveLength(models);
+      expect((await client.request("session/prompt", prompt(created.result.sessionId))).result.stopReason).toBe("end_turn");
+    }
+    const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses");
+    expect(posts.map((r) => [r.headers["x-constellation-tunnel"], (r.body!.constellation as any).runtime])).toEqual([["new-runtime", "new-runtime"], ["new-runtime", "new-runtime"]]);
+  }, TIMEOUT);
+
+  test("shows an earlier process's open prompt again, then sends the new message", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const outstanding = () => new Response(JSON.stringify({ error: {
+      code: "checkpoint_outstanding", message: "x", checkpoint: { id: "cp-1", kind: "permission" },
+      permission: { id: "cp-1", tool_name: "Bash", summary: "rm -rf build", targets: ["build"] },
+    } }), { status: 409, headers: { "content-type": "application/json" } });
+    const appliance = startFakeAppliance([permissionTurn(), outstanding, tunnelSse([ev("text_delta", { delta: "old work" }), ev("completed", { binding_state: "live" })]), doneTurn]);
+    cleanupRouters.push(appliance.stop);
+    const first = await startTunnelSession(appliance, homeDir, workDir);
+    await new Promise<void>((crashed) => {
+      first.client.onServerRequest = () => { void first.client.kill().then(crashed); return "ignore"; };
+      first.client.request("session/prompt", prompt(first.sessionId, "first")).catch(() => {});
+    });
+    const second = await startTunnelSession(appliance, homeDir, workDir, first.sessionId);
+    second.client.onServerRequest = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    expect((await second.client.request("session/prompt", prompt(first.sessionId, "second"))).result.stopReason).toBe("end_turn");
+    expect(JSON.stringify(second.client.serverRequests)).toContain("rm -rf build");
+    const envelopes = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => ({ ...(r.body!.constellation as any), input: r.body!.input as any[] }));
+    expect(envelopes).toHaveLength(4);
+    expect(envelopes[2].checkpoint_answer).toEqual({ checkpoint_id: "cp-1", kind: "permission", decision: "allow" });
+    expect(envelopes[2].client_turn_id).toBe(envelopes[0].client_turn_id);
+    expect(envelopes[3].client_turn_id).toBe(envelopes[1].client_turn_id);
+    expect([envelopes[3].handoff, envelopes[3].input[0].content]).toEqual(["resume", "second"]);
+  }, TIMEOUT);
+
+  test("after Stop, resumes the native session first and falls back to the transcript", async () => {
+    const { appliance, client, sessionId } = await session([
+      () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(`event: constellation.text_delta\ndata: ${JSON.stringify({ runtime_session_id: "rs-1", delta: "partial" })}\n\n`)) }), { headers: { "content-type": "text/event-stream" } }),
+      errorTurn(409, "session_expired"), doneTurn,
+    ]);
+    const pending = client.request("session/prompt", prompt(sessionId, "long job"));
+    while (!JSON.stringify(client.updates()).includes("partial")) await Bun.sleep(10);
+    client.notify("session/cancel", { sessionId });
+    expect((await pending).result.stopReason).toBe("cancelled");
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
+    const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses").map((r) => r.body as any);
+    expect(posts.map((b) => b.constellation.handoff)).toEqual(["fresh", "resume", "transcript"]);
+    expect(posts[2].input[0].handoff_transcript).toBe("user: long job\n\nassistant: partial\n\n");
   }, TIMEOUT);
 
   test("never offers a permission it cannot show whole", async () => {

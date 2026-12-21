@@ -4,107 +4,112 @@ const display_width = @import("../core/shared/display_width.zig");
 const runtime = @import("runtime.zig");
 const transport = @import("tunnel_transport.zig");
 
-// Raw tunnel mode (docs/cxn/RAW-TUNNEL-MODE.md v2): cxn is the UI in
-// front of the vendor runtime on a self-hosted appliance (D4/D6).
-// This file owns selection, the co-location/capability gate, the
-// three-model v1 allowlist, per-session sidecar state, and the turn
-// runner. The runner executes no tools; it relays events and answers
-// permission/question checkpoints through host callbacks.
+// Raw tunnel mode (docs/cxn/RAW-TUNNEL-MODE.md): cxn is the UI in front of
+// a vendor runtime that the router hosts. This file owns selection, the
+// capability gate, the offers read from the router's catalog, per-session
+// sidecar state, and the turn runner. The runner executes no tools; it
+// relays events and answers permission/question checkpoints through host
+// callbacks.
 
 const Allocator = std.mem.Allocator;
 
 pub const transport_mod = transport;
 
-pub const RuntimeKind = enum {
-    off,
-    claude_code,
-    codex,
-    muse_code,
-
-    pub fn label(self: RuntimeKind) []const u8 {
-        return switch (self) {
-            .off => "off",
-            .claude_code => "claude-code",
-            .codex => "codex",
-            .muse_code => "muse-code",
-        };
-    }
-
-    pub fn parse(raw: []const u8) ?RuntimeKind {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "off")) return .off;
-        if (std.ascii.eqlIgnoreCase(trimmed, "claude-code") or
-            std.ascii.eqlIgnoreCase(trimmed, "claude") or
-            std.ascii.eqlIgnoreCase(trimmed, "anthropic")) return .claude_code;
-        if (std.ascii.eqlIgnoreCase(trimmed, "codex")) return .codex;
-        if (std.ascii.eqlIgnoreCase(trimmed, "muse-code") or
-            std.ascii.eqlIgnoreCase(trimmed, "muse")) return .muse_code;
-        return null;
-    }
-};
-
+/// A model the router serves through a native runtime. Both strings come from
+/// the router's catalog and live as long as the process.
 pub const Offer = struct {
     model: []const u8,
-    runtime_kind: RuntimeKind,
-    provider_label: []const u8,
+    runtime_id: []const u8,
 };
 
-/// V1 tunnel allowlist: exactly the three models the operator asked
-/// for. Model ids are router catalog ids (normalized form).
-pub const offers = [_]Offer{
-    .{ .model = "anthropic/claude-opus-5-6", .runtime_kind = .claude_code, .provider_label = "Anthropic" },
-    .{ .model = "gpt-6.3-astra", .runtime_kind = .muse_code, .provider_label = "Muse" },
-    .{ .model = "muse-ember-1.1", .runtime_kind = .muse_code, .provider_label = "Muse" },
-};
+const max_runtime_id_bytes: usize = 64;
 
-pub fn normalizeTunnelModel(raw: []const u8) []const u8 {
-    const trimmed = runtime.normalizeRequestedModel(raw);
-    if (std.ascii.eqlIgnoreCase(trimmed, "claude-opus-5-6")) return "anthropic/claude-opus-5-6";
-    return trimmed;
+/// Runtime ids go into a request header and into saved state.
+pub fn isValidRuntimeId(id: []const u8) bool {
+    if (id.len == 0 or id.len > max_runtime_id_bytes) return false;
+    for (id) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    return true;
 }
 
+var offers_mutex: std.Io.Mutex = .init;
+var offers: std.ArrayList(Offer) = .empty;
+/// Never freed, so an `Offer` stays valid across catalog refreshes. Bounded by
+/// the distinct ids the router names.
+var interned: std.ArrayList([]const u8) = .empty;
+
+fn intern(text: []const u8) Allocator.Error![]const u8 {
+    for (interned.items) |known| if (std.mem.eql(u8, known, text)) return known;
+    const alloc = std.heap.page_allocator;
+    try interned.ensureUnusedCapacity(alloc, 1);
+    const copy = try alloc.dupe(u8, text);
+    interned.appendAssumeCapacity(copy);
+    return copy;
+}
+
+/// Replaces the offers with those of a newly read catalog. Copies `list`.
+pub fn setOffers(list: []const Offer) Allocator.Error!void {
+    const io = io_mod.getIo();
+    offers_mutex.lockUncancelable(io);
+    defer offers_mutex.unlock(io);
+    offers.clearRetainingCapacity();
+    for (list) |offer| {
+        try offers.append(std.heap.page_allocator, .{ .model = try intern(offer.model), .runtime_id = try intern(offer.runtime_id) });
+    }
+}
+
+/// Finds the offer for a model id, or for its last part when no full id
+/// matches.
 pub fn lookupOffer(raw_model: []const u8) ?Offer {
-    const model = normalizeTunnelModel(raw_model);
-    for (offers) |offer| {
-        if (std.ascii.eqlIgnoreCase(model, offer.model)) return offer;
+    const model = runtime.normalizeRequestedModel(raw_model);
+    if (model.len == 0) return null;
+    const io = io_mod.getIo();
+    offers_mutex.lockUncancelable(io);
+    defer offers_mutex.unlock(io);
+    for (offers.items) |offer| if (std.ascii.eqlIgnoreCase(model, offer.model)) return offer;
+    for (offers.items) |offer| {
+        const slash = std.mem.findScalarLast(u8, offer.model, '/') orelse continue;
+        if (std.ascii.eqlIgnoreCase(model, offer.model[slash + 1 ..])) return offer;
     }
     return null;
 }
 
-fn envRuntime() RuntimeKind {
-    const raw = io_mod.getenv("CXN_TUNNEL") orelse return .off;
-    return RuntimeKind.parse(raw) orelse .off;
+var forced_selection: ?[]const u8 = null;
+
+/// Borrows `selection`, a command-line argument, for the process. Called
+/// while arguments are parsed, before any other thread starts.
+pub fn setForcedSelection(selection: []const u8) error{InvalidTunnelValue}!void {
+    if (!isValidRuntimeId(selection)) return error.InvalidTunnelValue;
+    forced_selection = selection;
 }
 
-var forced_runtime = std.atomic.Value(u8).init(0); // @intFromEnum(RuntimeKind), 0 stays unset sentinel via has_forced
-
-var has_forced_runtime = std.atomic.Value(bool).init(false);
-
-pub fn setForcedRuntime(kind: RuntimeKind) void {
-    forced_runtime.store(@backingInt(kind), .seq_cst);
-    has_forced_runtime.store(true, .seq_cst);
-}
-
-/// Process tunnel selection: --tunnel flag wins, then CXN_TUNNEL.
-pub fn selectedRuntime() RuntimeKind {
-    if (has_forced_runtime.load(.seq_cst)) {
-        return @fromBackingInt(@intCast(forced_runtime.load(.seq_cst)));
-    }
-    return envRuntime();
+/// The selected runtime id or `auto`, or null when tunnel mode is off. The
+/// --tunnel flag wins over CXN_TUNNEL.
+fn selectedRuntime() ?[]const u8 {
+    const raw = forced_selection orelse io_mod.getenv("CXN_TUNNEL") orelse return null;
+    const value = std.mem.trim(u8, raw, " \t\r\n");
+    if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "off")) return null;
+    return value;
 }
 
 pub fn isTunnelSelected() bool {
-    return selectedRuntime() != .off;
+    return selectedRuntime() != null;
 }
 
-/// True when the session model is a v1 tunnel offer whose runtime
-/// matches the selected tunnel runtime (or selection is `auto`-less
-/// exact). Unknown runtime strings select nothing.
+/// True when `value` names this runtime, its family (`claude` for
+/// `claude-code`), or every runtime (`auto`).
+fn selects(value: []const u8, runtime_id: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(value, "auto")) return true;
+    if (!std.ascii.startsWithIgnoreCase(runtime_id, value)) return false;
+    return runtime_id.len == value.len or runtime_id[value.len] == '-';
+}
+
+pub fn isRuntimeSelected(runtime_id: []const u8) bool {
+    return selects(selectedRuntime() orelse return false, runtime_id);
+}
+
 pub fn activeOfferForModel(raw_model: []const u8) ?Offer {
     if (!isTunnelSelected()) return null;
-    const offer = lookupOffer(raw_model) orelse return null;
-    if (offer.runtime_kind != selectedRuntime()) return null;
-    return offer;
+    return lookupOffer(raw_model);
 }
 
 var router_supports_tunnel = std.atomic.Value(bool).init(false);
@@ -243,6 +248,9 @@ pub const SessionState = struct {
     state_path: []u8,
     tunnel_session_id: []u8,
     bindings: std.StringHashMapUnmanaged(Binding) = .empty,
+    /// The turn that opened the last checkpoint. Only it can answer that
+    /// checkpoint, also after cxn restarts.
+    open_turn_id: ?[]u8 = null,
     transcript: std.ArrayList(u8) = .empty,
     assistant_text: std.ArrayList(u8) = .empty,
 
@@ -283,6 +291,9 @@ pub const SessionState = struct {
                 } else |_| {}
             }
         }
+        if (root.get("open_turn_id")) |id| {
+            if (id == .string and id.string.len > 0) self.open_turn_id = self.alloc.dupe(u8, id.string) catch null;
+        }
         if (root.get("bindings")) |bindings| {
             if (bindings == .object) {
                 var it = bindings.object.iterator();
@@ -318,6 +329,10 @@ pub const SessionState = struct {
         const w = &out.writer;
         w.writeAll("{\"version\":1,\"tunnel_session_id\":") catch return;
         std.json.Stringify.value(self.tunnel_session_id, .{}, w) catch return;
+        if (self.open_turn_id) |id| {
+            w.writeAll(",\"open_turn_id\":") catch return;
+            std.json.Stringify.value(id, .{}, w) catch return;
+        }
         w.writeAll(",\"bindings\":{") catch return;
         var it = self.bindings.iterator();
         var first = true;
@@ -362,6 +377,7 @@ pub const SessionState = struct {
     pub fn deinit(self: *SessionState) void {
         self.alloc.free(self.state_path);
         self.alloc.free(self.tunnel_session_id);
+        if (self.open_turn_id) |id| self.alloc.free(id);
         var it = self.bindings.iterator();
         while (it.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
@@ -389,6 +405,12 @@ pub const SessionState = struct {
         }
         if (gop.found_existing) self.alloc.free(key);
         gop.value_ptr.* = binding;
+    }
+
+    fn rememberOpenTurn(self: *SessionState, turn_id: []const u8) void {
+        const copy = self.alloc.dupe(u8, turn_id) catch return;
+        if (self.open_turn_id) |old| self.alloc.free(old);
+        self.open_turn_id = copy;
     }
 
     pub fn hasLiveBinding(self: *SessionState, runtime_id: []const u8, model: []const u8) bool {
@@ -615,6 +637,14 @@ const Runner = struct {
         return out;
     }
 
+    /// The router may keep a stopped turn's native session, so the next turn
+    /// tries to resume it. When it cannot, the router answers
+    /// `session_expired` and the turn is reseeded.
+    fn rememberSession(self: *Runner) void {
+        const id = self.runtime_session_id orelse return;
+        self.state.rememberBinding(self.runtime_id, self.model, id, "live") catch {};
+    }
+
     fn dupeOrNull(self: *Runner, text: ?[]const u8) ?[]u8 {
         const value = text orelse return null;
         return self.alloc.dupe(u8, value) catch null;
@@ -757,7 +787,8 @@ fn denyOpenCheckpoint(alloc: Allocator, sent: transport.TurnRequest, runner: *Ru
 }
 
 /// Ends a cancelled turn, keeping what the user already saw for a reseed.
-fn cancelledOutcome(alloc: Allocator, state: *SessionState) TurnOutcome {
+fn cancelledOutcome(alloc: Allocator, state: *SessionState, runner: *Runner) TurnOutcome {
+    runner.rememberSession();
     if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
     state.save();
     return .{ .cancelled = true, .assistant_text = state.assistant_text.toOwnedSlice(alloc) catch &.{} };
@@ -803,7 +834,7 @@ pub fn runTurn(
     reasoning_effort: ?[]const u8,
     callbacks: *const Callbacks,
 ) TurnError!TurnOutcome {
-    const runtime_id = offer.runtime_kind.label();
+    const runtime_id = offer.runtime_id;
     if (gateRefusal(alloc)) |refusal| {
         if (refusal) |message| {
             callbacks.on_notice(callbacks.ctx, message) catch {};
@@ -818,12 +849,6 @@ pub fn runTurn(
     defer alloc.free(history);
     const reseed: transport.Handoff = if (history.len > 0) .transcript else .fresh;
     state.appendTranscript("user", user_text);
-    // A failed turn keeps what the user already saw for a later handoff.
-    errdefer {
-        if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
-        state.save();
-    }
-
     const client_turn_id = newUuid(alloc) catch return error.OutOfMemory;
     defer alloc.free(client_turn_id);
 
@@ -836,10 +861,22 @@ pub fn runTurn(
     };
     defer runner.deinit();
 
+    // A failed turn keeps what the user already saw for a later handoff.
+    errdefer {
+        runner.rememberSession();
+        if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
+        state.save();
+    }
+
     const has_binding = state.hasLiveBinding(runtime_id, model);
     var handoff: transport.Handoff = if (has_binding) .resumed else reseed;
     var reseeded = false;
     var pending_answer: ?transport.CheckpointAnswer = null;
+    // Set while an earlier turn's checkpoint is shown again and that turn
+    // finishes. The user's new text is sent after it.
+    var earlier_turn: ?[]u8 = null;
+    defer if (earlier_turn) |id| alloc.free(id);
+    var shown_again = false;
 
     while (true) {
         runner.resetStream();
@@ -852,11 +889,11 @@ pub fn runTurn(
             }
         }
 
-        const req: transport.TurnRequest = .{
+        var req: transport.TurnRequest = .{
             .model = model,
             .runtime_id = runtime_id,
             .tunnel_session_id = state.tunnel_session_id,
-            .client_turn_id = client_turn_id,
+            .client_turn_id = earlier_turn orelse client_turn_id,
             .user_text = if (pending_answer == null) user_text else null,
             .handoff = handoff,
             .handoff_transcript = if (handoff == .transcript) history else null,
@@ -870,7 +907,7 @@ pub fn runTurn(
             outcome.deinit(alloc);
             denyOpenCheckpoint(alloc, req, &runner, status);
             // The cancel can surface as any error on the closed socket.
-            if (err == error.Cancelled or callbacks.cancel_flag.load(.seq_cst)) return cancelledOutcome(alloc, state);
+            if (err == error.Cancelled or callbacks.cancel_flag.load(.seq_cst)) return cancelledOutcome(alloc, state, &runner);
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.InvalidTunnelRequest) return error.InvalidTunnelRequest;
             if (err == error.MissingConstellationApiKey) return error.MissingConstellationApiKey;
@@ -882,31 +919,42 @@ pub fn runTurn(
             return error.TunnelFailed;
         };
 
-        const failed_code = outcome.error_code;
-        if (failed_code) |code| {
+        if (outcome.error_code) |code| rejected: {
+            defer outcome.deinit(alloc);
             const message = outcome.error_message orelse "";
             if (std.mem.eql(u8, code, "session_expired") and !reseeded and pending_answer == null) {
                 reseeded = true;
-                handoff = .transcript;
+                handoff = reseed;
                 callbacks.on_notice(callbacks.ctx, "Native session expired; reseeding with a handoff transcript.") catch {};
-                outcome.deinit(alloc);
                 continue;
             }
-            // Left by a turn that ended without an answer, such as a crash.
-            // Only that turn may answer it, so replace the native session.
-            if (std.mem.eql(u8, code, "checkpoint_outstanding") and !reseeded and pending_answer == null) {
+            const outstanding = pending_answer == null and std.mem.eql(u8, code, "checkpoint_outstanding");
+            if (outstanding and !shown_again and state.open_turn_id != null and runner.terminal_kind == .checkpoint) {
+                // Left by a turn that ended without an answer, such as a
+                // crash. Show it again and let that turn finish first.
+                shown_again = true;
+                earlier_turn = alloc.dupe(u8, state.open_turn_id.?) catch return error.OutOfMemory;
+                req.client_turn_id = earlier_turn.?;
+                callbacks.on_notice(callbacks.ctx, "An earlier turn is still waiting for this answer. Your new message is sent after it finishes.") catch {};
+                break :rejected;
+            }
+            if (outstanding and !reseeded) {
                 reseeded = true;
                 handoff = reseed;
                 callbacks.on_notice(callbacks.ctx, "An earlier turn left a prompt unanswered. It was not approved. Starting a new native session from the transcript.") catch {};
-                outcome.deinit(alloc);
                 continue;
             }
             noticeFailure(alloc, callbacks, code, message);
+            if (earlier_turn) |id| {
+                // The earlier turn is over. The new text can still be sent.
+                alloc.free(id);
+                earlier_turn = null;
+                pending_answer = null;
+                continue;
+            }
             denyOpenCheckpoint(alloc, req, &runner, outcome.http_status);
-            outcome.deinit(alloc);
             return error.TunnelFailed;
         }
-        outcome.deinit(alloc);
 
         if (!runner.saw_terminal) {
             callbacks.on_notice(callbacks.ctx, "Tunnel stream ended without a terminal event.") catch {};
@@ -915,6 +963,12 @@ pub fn runTurn(
 
         switch (runner.terminal_kind) {
             .completed => {
+                if (earlier_turn) |id| {
+                    alloc.free(id);
+                    earlier_turn = null;
+                    pending_answer = null;
+                    continue;
+                }
                 if (runner.runtime_session_id) |rsid| {
                     state.rememberBinding(runtime_id, model, rsid, runner.binding_state) catch {};
                 } else {
@@ -942,8 +996,12 @@ pub fn runTurn(
                 handoff = .resumed;
                 if (callbacks.cancel_flag.load(.seq_cst)) {
                     denyOpenCheckpoint(alloc, req, &runner, null);
-                    return cancelledOutcome(alloc, state);
+                    return cancelledOutcome(alloc, state, &runner);
                 }
+                // Saved before the prompt, so it survives a crash there.
+                state.rememberOpenTurn(req.client_turn_id);
+                runner.rememberSession();
+                state.save();
                 // A prompt that cannot be shown is a denial, never an open
                 // checkpoint.
                 if (is_question) {
@@ -971,13 +1029,9 @@ pub fn runTurn(
                     ) catch false;
                     pending_answer = try runner.checkpointAnswer(cp_id, false, if (allowed) "allow" else "deny");
                 }
-                if (runner.runtime_session_id) |rsid| {
-                    state.rememberBinding(runtime_id, model, rsid, "live") catch {};
-                }
-                state.save();
                 if (callbacks.cancel_flag.load(.seq_cst)) {
                     denyOpenCheckpoint(alloc, req, &runner, null);
-                    return cancelledOutcome(alloc, state);
+                    return cancelledOutcome(alloc, state, &runner);
                 }
                 continue;
             },
@@ -985,12 +1039,18 @@ pub fn runTurn(
                 const code = runner.failed_code orelse "runtime_failed";
                 if (std.mem.eql(u8, code, "session_expired") and !reseeded and pending_answer == null) {
                     reseeded = true;
-                    handoff = .transcript;
+                    handoff = reseed;
                     callbacks.on_notice(callbacks.ctx, "Native session expired; reseeding with a handoff transcript.") catch {};
                     continue;
                 }
                 const message = runner.failed_message orelse "";
                 noticeFailure(alloc, callbacks, code, message);
+                if (earlier_turn) |id| {
+                    alloc.free(id);
+                    earlier_turn = null;
+                    pending_answer = null;
+                    continue;
+                }
                 return error.TunnelFailed;
             },
             .none => unreachable,
@@ -998,14 +1058,20 @@ pub fn runTurn(
     }
 }
 
-test "tunnel allowlist maps the three v1 models" {
-    const opus = lookupOffer("claude-opus-5-6").?;
-    try std.testing.expectEqual(RuntimeKind.claude_code, opus.runtime_kind);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-5-6", opus.model);
-    try std.testing.expectEqual(RuntimeKind.muse_code, lookupOffer("gpt-6.3-astra").?.runtime_kind);
-    try std.testing.expectEqual(RuntimeKind.muse_code, lookupOffer("muse-ember-1.1").?.runtime_kind);
-    try std.testing.expect(lookupOffer("gpt-5.5") == null);
+test "offers come from the catalog and match by id or last part" {
+    defer setOffers(&.{}) catch {};
+    var model = "vendor/model-1".*;
+    try setOffers(&.{ .{ .model = &model, .runtime_id = "some-runtime" }, .{ .model = "plain", .runtime_id = "other" } });
+    @memset(&model, 'x');
+    try std.testing.expectEqualStrings("vendor/model-1", lookupOffer("cxn:VENDOR/model-1").?.model);
+    try std.testing.expectEqualStrings("some-runtime", lookupOffer("model-1").?.runtime_id);
+    try std.testing.expectEqualStrings("other", lookupOffer("plain").?.runtime_id);
     try std.testing.expect(lookupOffer("constellation/auto") == null);
+    try std.testing.expect(lookupOffer("") == null);
+    const held = lookupOffer("plain").?;
+    try setOffers(&.{});
+    try std.testing.expect(lookupOffer("plain") == null);
+    try std.testing.expectEqualStrings("plain", held.model);
 }
 
 test "tunnel turns need https except on loopback" {
@@ -1075,9 +1141,11 @@ test "a long transcript hands off its recent tail in whole characters" {
     try std.testing.expect(by_char.len > 60 * 1024 and std.unicode.utf8ValidateSlice(by_char));
 }
 
-test "runtime selection parses aliases and off" {
-    try std.testing.expectEqual(RuntimeKind.claude_code, RuntimeKind.parse("claude").?);
-    try std.testing.expectEqual(RuntimeKind.muse_code, RuntimeKind.parse("muse-code").?);
-    try std.testing.expectEqual(RuntimeKind.off, RuntimeKind.parse("").?);
-    try std.testing.expect(RuntimeKind.parse("bogus") == null);
+test "a selection names a runtime, its family, or all" {
+    try std.testing.expect(selects("claude-code", "claude-code"));
+    try std.testing.expect(selects("Claude", "claude-code"));
+    try std.testing.expect(!selects("claude-co", "claude-code"));
+    try std.testing.expect(!selects("codex", "claude-code"));
+    try std.testing.expect(selects("auto", "codex"));
+    try std.testing.expect(!isValidRuntimeId("a\r\nb") and !isValidRuntimeId("") and isValidRuntimeId("codex"));
 }
