@@ -107,9 +107,10 @@ pub fn isRuntimeSelected(runtime_id: []const u8) bool {
     return selects(selectedRuntime() orelse return false, runtime_id);
 }
 
-pub fn activeOfferForModel(raw_model: []const u8) ?Offer {
-    if (!isTunnelSelected()) return null;
-    return lookupOffer(raw_model);
+/// Explains why a session's model cannot start a tunnel turn. Caller frees.
+pub fn missingOfferNotice(alloc: Allocator, model: []const u8) ![]u8 {
+    if (try gateRefusal(alloc)) |message| return message;
+    return alloc.print("Tunnel mode refused: the router does not offer {s} through the selected runtime ({s}) right now. Try again later, or choose a listed model.", .{ model, selectedRuntime() orelse "off" });
 }
 
 var router_supports_tunnel = std.atomic.Value(bool).init(false);
@@ -234,8 +235,12 @@ fn utf8Tail(text: []const u8, max_bytes: usize) []const u8 {
 pub const Binding = struct {
     runtime_session_id: ?[]u8 = null,
     state: []const u8 = "unknown",
+    /// The turn that opened the binding's last checkpoint. Only that turn can
+    /// answer it, also after cxn restarts.
+    open_turn_id: ?[]u8 = null,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
+        if (self.open_turn_id) |v| alloc.free(v);
         if (self.runtime_session_id) |v| alloc.free(v);
         self.* = .{};
     }
@@ -248,11 +253,10 @@ pub const SessionState = struct {
     state_path: []u8,
     tunnel_session_id: []u8,
     bindings: std.StringHashMapUnmanaged(Binding) = .empty,
-    /// The turn that opened the last checkpoint. Only it can answer that
-    /// checkpoint, also after cxn restarts.
-    open_turn_id: ?[]u8 = null,
     transcript: std.ArrayList(u8) = .empty,
     assistant_text: std.ArrayList(u8) = .empty,
+    /// How much of `assistant_text` is already in `transcript`.
+    recorded_answer_bytes: usize = 0,
 
     pub fn load(alloc: Allocator, session_id: []const u8) !SessionState {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -291,9 +295,6 @@ pub const SessionState = struct {
                 } else |_| {}
             }
         }
-        if (root.get("open_turn_id")) |id| {
-            if (id == .string and id.string.len > 0) self.open_turn_id = self.alloc.dupe(u8, id.string) catch null;
-        }
         if (root.get("bindings")) |bindings| {
             if (bindings == .object) {
                 var it = bindings.object.iterator();
@@ -302,6 +303,9 @@ pub const SessionState = struct {
                     var binding: Binding = .{};
                     if (entry.value_ptr.*.object.get("runtime_session_id")) |rsid| {
                         if (rsid == .string) binding.runtime_session_id = self.alloc.dupe(u8, rsid.string) catch null;
+                    }
+                    if (entry.value_ptr.*.object.get("open_turn_id")) |id| {
+                        if (id == .string and id.string.len > 0) binding.open_turn_id = self.alloc.dupe(u8, id.string) catch null;
                     }
                     if (entry.value_ptr.*.object.get("state")) |st| {
                         if (st == .string) binding.state = if (std.mem.eql(u8, st.string, "live")) "live" else if (std.mem.eql(u8, st.string, "completed")) "completed" else "unknown";
@@ -329,10 +333,6 @@ pub const SessionState = struct {
         const w = &out.writer;
         w.writeAll("{\"version\":1,\"tunnel_session_id\":") catch return;
         std.json.Stringify.value(self.tunnel_session_id, .{}, w) catch return;
-        if (self.open_turn_id) |id| {
-            w.writeAll(",\"open_turn_id\":") catch return;
-            std.json.Stringify.value(id, .{}, w) catch return;
-        }
         w.writeAll(",\"bindings\":{") catch return;
         var it = self.bindings.iterator();
         var first = true;
@@ -348,6 +348,10 @@ pub const SessionState = struct {
             }
             w.writeAll(",\"state\":") catch return;
             std.json.Stringify.value(entry.value_ptr.state, .{}, w) catch return;
+            if (entry.value_ptr.open_turn_id) |id| {
+                w.writeAll(",\"open_turn_id\":") catch return;
+                std.json.Stringify.value(id, .{}, w) catch return;
+            }
             w.writeAll("}") catch return;
         }
         w.writeAll("},\"transcript\":") catch return;
@@ -377,7 +381,6 @@ pub const SessionState = struct {
     pub fn deinit(self: *SessionState) void {
         self.alloc.free(self.state_path);
         self.alloc.free(self.tunnel_session_id);
-        if (self.open_turn_id) |id| self.alloc.free(id);
         var it = self.bindings.iterator();
         while (it.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
@@ -399,6 +402,8 @@ pub const SessionState = struct {
             return err;
         };
         if (gop.found_existing) {
+            binding.open_turn_id = gop.value_ptr.open_turn_id;
+            gop.value_ptr.open_turn_id = null;
             gop.value_ptr.deinit(self.alloc);
         } else {
             // gop key is the caller's slice; keep ownership transferred.
@@ -407,16 +412,30 @@ pub const SessionState = struct {
         gop.value_ptr.* = binding;
     }
 
-    fn rememberOpenTurn(self: *SessionState, turn_id: []const u8) void {
-        const copy = self.alloc.dupe(u8, turn_id) catch return;
-        if (self.open_turn_id) |old| self.alloc.free(old);
-        self.open_turn_id = copy;
+    /// Records which turn opened the checkpoint a binding waits on.
+    fn rememberOpenTurn(self: *SessionState, runtime_id: []const u8, model: []const u8, runtime_session_id: ?[]const u8, turn_id: []const u8) !void {
+        try self.rememberBinding(runtime_id, model, runtime_session_id, "live");
+        const copy = try self.alloc.dupe(u8, turn_id);
+        const binding = self.findBinding(runtime_id, model) orelse return self.alloc.free(copy);
+        if (binding.open_turn_id) |old| self.alloc.free(old);
+        binding.open_turn_id = copy;
+    }
+
+    fn findBinding(self: *SessionState, runtime_id: []const u8, model: []const u8) ?*Binding {
+        var key_buf: [2048]u8 = undefined;
+        const key = std.mem.print(&key_buf, "{s}:{s}", .{ runtime_id, model }) catch return null;
+        return self.bindings.getPtr(key);
+    }
+
+    /// Adds the answer text that is not in the transcript yet.
+    fn recordAnswer(self: *SessionState) void {
+        const text = self.assistant_text.items[self.recorded_answer_bytes..];
+        if (text.len > 0) self.appendTranscript("assistant", text);
+        self.recorded_answer_bytes = self.assistant_text.items.len;
     }
 
     pub fn hasLiveBinding(self: *SessionState, runtime_id: []const u8, model: []const u8) bool {
-        var key_buf: [512]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "{s}:{s}", .{ runtime_id, model }) catch return false;
-        const found = self.bindings.get(key) orelse return false;
+        const found = self.findBinding(runtime_id, model) orelse return false;
         return std.mem.eql(u8, found.state, "live") or std.mem.eql(u8, found.state, "completed");
     }
 
@@ -786,10 +805,26 @@ fn denyOpenCheckpoint(alloc: Allocator, sent: transport.TurnRequest, runner: *Ru
     transport.streamTurn(alloc, request, &unset, runner, Runner.onEvent, &outcome) catch {};
 }
 
+/// Puts an earlier turn's late answer before the new message, so a handoff
+/// tells the new native session what that turn did.
+fn refreshHistory(alloc: Allocator, state: *SessionState, user_text: []const u8, history: *[]u8, reseed: *transport.Handoff) error{OutOfMemory}!void {
+    const entry = try alloc.print("user: {s}\n\n", .{user_text});
+    defer alloc.free(entry);
+    if (std.mem.endsWith(u8, state.transcript.items, entry)) {
+        state.transcript.shrinkRetainingCapacity(state.transcript.items.len - entry.len);
+    }
+    state.recordAnswer();
+    const updated = state.handoffText(alloc) catch return error.OutOfMemory;
+    alloc.free(history.*);
+    history.* = updated;
+    reseed.* = if (updated.len > 0) .transcript else .fresh;
+    state.appendTranscript("user", user_text);
+}
+
 /// Ends a cancelled turn, keeping what the user already saw for a reseed.
 fn cancelledOutcome(alloc: Allocator, state: *SessionState, runner: *Runner) TurnOutcome {
     runner.rememberSession();
-    if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
+    state.recordAnswer();
     state.save();
     return .{ .cancelled = true, .assistant_text = state.assistant_text.toOwnedSlice(alloc) catch &.{} };
 }
@@ -844,10 +879,11 @@ pub fn runTurn(
     } else |err| return err;
 
     state.assistant_text.clearRetainingCapacity();
+    state.recorded_answer_bytes = 0;
     // Taken before this turn's text, which is sent on its own.
-    const history = state.handoffText(alloc) catch return error.OutOfMemory;
+    var history = state.handoffText(alloc) catch return error.OutOfMemory;
     defer alloc.free(history);
-    const reseed: transport.Handoff = if (history.len > 0) .transcript else .fresh;
+    var reseed: transport.Handoff = if (history.len > 0) .transcript else .fresh;
     state.appendTranscript("user", user_text);
     const client_turn_id = newUuid(alloc) catch return error.OutOfMemory;
     defer alloc.free(client_turn_id);
@@ -864,7 +900,7 @@ pub fn runTurn(
     // A failed turn keeps what the user already saw for a later handoff.
     errdefer {
         runner.rememberSession();
-        if (state.assistant_text.items.len > 0) state.appendTranscript("assistant", state.assistant_text.items);
+        state.recordAnswer();
         state.save();
     }
 
@@ -929,11 +965,12 @@ pub fn runTurn(
                 continue;
             }
             const outstanding = pending_answer == null and std.mem.eql(u8, code, "checkpoint_outstanding");
-            if (outstanding and !shown_again and state.open_turn_id != null and runner.terminal_kind == .checkpoint) {
+            const opened_by = if (state.findBinding(runtime_id, model)) |binding| binding.open_turn_id else null;
+            if (outstanding and !shown_again and opened_by != null and runner.terminal_kind == .checkpoint) {
                 // Left by a turn that ended without an answer, such as a
                 // crash. Show it again and let that turn finish first.
                 shown_again = true;
-                earlier_turn = alloc.dupe(u8, state.open_turn_id.?) catch return error.OutOfMemory;
+                earlier_turn = alloc.dupe(u8, opened_by.?) catch return error.OutOfMemory;
                 req.client_turn_id = earlier_turn.?;
                 callbacks.on_notice(callbacks.ctx, "An earlier turn is still waiting for this answer. Your new message is sent after it finishes.") catch {};
                 break :rejected;
@@ -946,10 +983,10 @@ pub fn runTurn(
             }
             noticeFailure(alloc, callbacks, code, message);
             if (earlier_turn) |id| {
-                // The earlier turn is over. The new text can still be sent.
                 alloc.free(id);
                 earlier_turn = null;
                 pending_answer = null;
+                try refreshHistory(alloc, state, user_text, &history, &reseed);
                 continue;
             }
             denyOpenCheckpoint(alloc, req, &runner, outcome.http_status);
@@ -967,6 +1004,7 @@ pub fn runTurn(
                     alloc.free(id);
                     earlier_turn = null;
                     pending_answer = null;
+                    try refreshHistory(alloc, state, user_text, &history, &reseed);
                     continue;
                 }
                 if (runner.runtime_session_id) |rsid| {
@@ -974,9 +1012,7 @@ pub fn runTurn(
                 } else {
                     state.rememberBinding(runtime_id, model, null, runner.binding_state) catch {};
                 }
-                if (state.assistant_text.items.len > 0) {
-                    state.appendTranscript("assistant", state.assistant_text.items);
-                }
+                state.recordAnswer();
                 state.save();
                 const text = state.assistant_text.toOwnedSlice(alloc) catch return error.OutOfMemory;
                 state.assistant_text.clearRetainingCapacity();
@@ -999,8 +1035,7 @@ pub fn runTurn(
                     return cancelledOutcome(alloc, state, &runner);
                 }
                 // Saved before the prompt, so it survives a crash there.
-                state.rememberOpenTurn(req.client_turn_id);
-                runner.rememberSession();
+                state.rememberOpenTurn(runtime_id, model, runner.runtime_session_id, req.client_turn_id) catch {};
                 state.save();
                 // A prompt that cannot be shown is a denial, never an open
                 // checkpoint.
@@ -1049,6 +1084,7 @@ pub fn runTurn(
                     alloc.free(id);
                     earlier_turn = null;
                     pending_answer = null;
+                    try refreshHistory(alloc, state, user_text, &history, &reseed);
                     continue;
                 }
                 return error.TunnelFailed;

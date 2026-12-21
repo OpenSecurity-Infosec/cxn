@@ -180,6 +180,21 @@ pub fn checkApiKey(
     }
 }
 
+/// Reads the router's tunnel offers and capability again. A model is offered
+/// only while a seat can serve it, so an offer missing from the last catalog
+/// may be back. Leaves the shared model catalog alone.
+pub fn refreshTunnelOffers(alloc: Allocator, cancel_flag: *std.atomic.Value(bool)) void {
+    const base_url = runtime.resolveBaseUrl();
+    if (!tunnel.isAllowedBaseUrl(base_url)) return;
+    const key = runtime.resolveApiKeyAlloc(alloc) catch return;
+    defer if (key) |value| secret.zeroAndFree(alloc, value);
+    var outcome = fetchLiveCatalog(alloc, base_url, key, key == null, cancel_flag, background_fetch_timeout_ms) catch return;
+    switch (outcome) {
+        .loaded => |*loaded| loaded.deinit(alloc),
+        .failed => {},
+    }
+}
+
 fn fetchCatalogForProvider(
     _: ?*anyopaque,
     alloc: Allocator,

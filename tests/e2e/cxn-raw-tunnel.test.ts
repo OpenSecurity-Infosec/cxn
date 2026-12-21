@@ -42,6 +42,7 @@ function errorTurn(status: number, code: string): Turn {
 function startFakeAppliance(turns: Turn[], options: { tunnelCapability?: boolean; models?: unknown[] } = {}) {
   const requests: RecordedRequest[] = [];
   let turnIndex = 0;
+  let skipDenials = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -64,6 +65,7 @@ function startFakeAppliance(turns: Turn[], options: { tunnelCapability?: boolean
         });
       }
       if (req.method === "POST" && url.pathname === "/api/v1/responses") {
+        if (skipDenials && (body!.constellation as any).checkpoint_answer?.decision === "deny") return new Response(JSON.stringify({ error: { code: "unknown_checkpoint", message: "x" } }), { status: 400 });
         const sse = turns[turnIndex++];
         if (!sse) {
           return new Response(JSON.stringify({ error: { code: "no_stub_turn", message: "no stub turn" } }), {
@@ -77,7 +79,7 @@ function startFakeAppliance(turns: Turn[], options: { tunnelCapability?: boolean
       return new Response("{}", { status: 404, headers: { "content-type": "application/json" } });
     },
   });
-  return { baseUrl: `http://127.0.0.1:${server.port}/api/v1`, requests, stop: () => server.stop(true) };
+  return { baseUrl: `http://127.0.0.1:${server.port}/api/v1`, requests, stop: () => server.stop(true), skipDenials: () => { skipDenials = true; } };
 }
 
 function cleanEnv(overrides: Record<string, string | undefined>): Record<string, string> {
@@ -355,7 +357,7 @@ describe("cxn raw tunnel mode", () => {
       prompt: [{ type: "text", text: "hello tunnel" }],
     });
     expect(promptResp.result.stopReason).toBe("refused");
-    expect(JSON.stringify(client.notifications)).toContain("not available through the selected tunnel runtime");
+    expect(JSON.stringify(client.notifications)).toContain("does not offer anthropic/claude-opus-5-5 through the selected runtime (claude-code)");
     expect(appliance.requests.filter((r) => r.method === "POST")).toHaveLength(0);
   }, TIMEOUT);
 
@@ -567,6 +569,40 @@ describe("cxn raw tunnel mode", () => {
     }
     const posts = appliance.requests.filter((r) => r.path === "/api/v1/responses");
     expect(posts.map((r) => [r.headers["x-constellation-tunnel"], (r.body!.constellation as any).runtime])).toEqual([["new-runtime", "new-runtime"], ["new-runtime", "new-runtime"]]);
+  }, TIMEOUT);
+
+  test("works again once the router offers the model again", async () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const options = { models: [] as unknown[], tunnelCapability: false };
+    const appliance = startFakeAppliance([doneTurn], options);
+    cleanupRouters.push(appliance.stop);
+    const client = new AcpClient(workDir, cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: appliance.baseUrl, CXN_API_KEY: "tunnel-test-key", CXN_TUNNEL: "claude", FX_MODEL: "anthropic/claude-opus-5-6" }));
+    cleanupClients.push(client);
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const { sessionId } = (await client.request("session/new", { cwd: workDir, mcpServers: [] })).result;
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("refused");
+    options.models = TUNNEL_MODELS;
+    options.tunnelCapability = true;
+    expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
+  }, TIMEOUT);
+
+  test("tells a new native session what the re-shown turn did", async () => {
+    const outstanding = () => new Response(JSON.stringify({ error: {
+      code: "checkpoint_outstanding", message: "x", checkpoint: { id: "cp-1", kind: "permission" }, permission: { id: "cp-1", tool_name: "Bash", summary: "ls", targets: [] },
+    } }), { status: 409, headers: { "content-type": "application/json" } });
+    const { appliance, client, sessionId } = await session([
+      permissionTurn(), errorTurn(500, "runtime_failed"), outstanding,
+      tunnelSse([ev("text_delta", { delta: "removed it" }), ev("failed", { error: { code: "runtime_failed", message: "x" } })]),
+      errorTurn(409, "session_expired"), doneTurn,
+    ]);
+    client.onServerRequest = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    // The denial that follows a failed answer takes one scripted reply too.
+    appliance.skipDenials();
+    expect((await client.request("session/prompt", prompt(sessionId, "first"))).result.stopReason).toBe("refused");
+    expect((await client.request("session/prompt", prompt(sessionId, "second"))).result.stopReason).toBe("end_turn");
+    const last = appliance.requests.filter((r) => r.path === "/api/v1/responses").at(-1)!.body!.input as any[];
+    expect(last[0].handoff_transcript).toBe("user: first\n\nassistant: removed it\n\n");
+    expect(last[1].content).toBe("second");
   }, TIMEOUT);
 
   test("shows an earlier process's open prompt again, then sends the new message", async () => {

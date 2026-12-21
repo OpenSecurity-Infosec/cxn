@@ -36,6 +36,7 @@ const server = @import("server.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const sessions = @import("sessions.zig");
 const constellation_runtime = @import("../constellation/runtime.zig");
+const constellation_catalog = @import("../constellation/catalog.zig");
 const constellation_tunnel = @import("../constellation/tunnel.zig");
 const constellation_acp_auth = @import("../constellation/acp_auth.zig");
 const client_instructions = @import("client_instructions.zig");
@@ -1269,15 +1270,18 @@ pub fn handlePrompt(
     // Downstream hook (cxn): raw tunnel sessions run through the
     // Constellation tunnel runner instead of the harness worker.
     // The vendor runtime owns prompt, tools, and loop (D4).
-    if (constellation_tunnel.activeOfferForModel(session.model)) |offer| {
-        return handleTunnelPrompt(&ctx, session, offer, prompt_input);
-    }
-    // A tunnel process never falls back to the harness loop, for example
-    // when a saved session still names a model that left the allowlist.
     if (constellation_tunnel.isTunnelSelected()) {
-        const gate = try constellation_tunnel.gateRefusal(alloc);
-        defer if (gate) |message| alloc.free(message);
-        ctx.sendNotice(gate orelse "Tunnel mode refused: this session's model is not available through the selected tunnel runtime. Choose a listed tunnel model or start a new session.") catch {};
+        if (constellation_tunnel.lookupOffer(session.model) == null or !constellation_tunnel.routerSupportsTunnel()) {
+            constellation_catalog.refreshTunnelOffers(alloc, &session.cancel_flag);
+        }
+        if (constellation_tunnel.lookupOffer(session.model)) |offer| {
+            return handleTunnelPrompt(&ctx, session, offer, prompt_input);
+        }
+        if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+        // A tunnel process never falls back to the harness loop.
+        const message = try constellation_tunnel.missingOfferNotice(alloc, session.model);
+        defer alloc.free(message);
+        ctx.sendNotice(message) catch {};
         return .{ .stop_reason = .refused };
     }
 

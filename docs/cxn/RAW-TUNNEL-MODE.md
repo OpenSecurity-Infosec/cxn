@@ -1105,7 +1105,9 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
   model. The offered models are the catalog entries with `"tunnel": true`
   whose `runtime` matches the selection.
 - Gate: HTTPS, or plain HTTP to loopback, plus the `raw-tunnel-v1`
-  catalog capability. A session on any other model is refused.
+  catalog capability. A session on any other model is refused. `cxn`
+  reads the catalog again first, because the router offers a model only
+  while a seat can serve it.
 - Transport/runner: section 8.3 serializer (never instructions or
   tools), section 8.4 SSE reduction, permission checkpoint via ACP
   `session/request_permission`, question checkpoint via direct
