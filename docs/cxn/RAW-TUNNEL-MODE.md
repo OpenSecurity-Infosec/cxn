@@ -17,8 +17,7 @@ sessions, one sandbox per workspace on infer. Any router reached over
 HTTPS may serve a tunnel turn. The router's side is in its
 `docs/cxn-router/RUNTIME-MODES.md`, section 4.
 This document was written against `cxn v0.2.2` on this branch and a
-read-only inspection of the router at
-`/home/agi/Projects/constellation-workspace/constellation-router`.
+read-only inspection of `constellation-router`.
 Router paths below are relative to that repository. No router file was
 edited and no live provider was called (R7.3).
 
@@ -72,22 +71,22 @@ in section 10.
 
 Invoking the binary as `cxn` (or `CXN_MODE` / `CXN_EXCLUSIVE`) selects
 the exclusive Constellation provider set
-([src/constellation/runtime.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/runtime.zig:18),
-[src/constellation/bundle.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/bundle.zig:90)).
+([src/constellation/runtime.zig:18](../../src/constellation/runtime.zig#L18),
+[src/constellation/bundle.zig:90](../../src/constellation/bundle.zig#L90)).
 Every provider slot (`gateway`, `codex`, `grok`) resolves to the same
 Constellation bundle, so no upstream provider can leak
-([src/constellation/bundle.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/bundle.zig:87)).
+([src/constellation/bundle.zig:87](../../src/constellation/bundle.zig#L87)).
 The base URL defaults to `https://infer.cxn.sh/api/v1` and is
 overridable only by `CXN_ROUTER_URL`, `CONSTELLATION_ROUTER_URL`, or
 `FX_CONSTELLATION_BASE_URL`
-([src/constellation/runtime.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/runtime.zig:78)).
+([src/constellation/runtime.zig:78](../../src/constellation/runtime.zig#L78)).
 Model discovery is `GET /models` with a disk-cached background sync
-([src/constellation/catalog.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/catalog.zig:98)).
+([src/constellation/catalog.zig:99](../../src/constellation/catalog.zig#L99)).
 A `x-constellation-capabilities` response header advertises
 `signaling-v1` and `refusal-codes-v1`; `cxn` gates body signaling on
 that negotiation
-([src/constellation/catalog.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/catalog.zig:266),
-[src/constellation/signaling.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/signaling.zig:76)).
+([src/constellation/catalog.zig:289](../../src/constellation/catalog.zig#L289),
+[src/constellation/signaling.zig:76](../../src/constellation/signaling.zig#L76)).
 
 ### 2.2 The turn wire protocol
 
@@ -96,39 +95,39 @@ Each model step is one stateless HTTP round-trip:
 - `POST {base}/responses`, `accept: text/event-stream`, bearer auth
   from `CXN_API_KEY` or `~/.fx/constellation.json`, or no auth header
   under `FX_AUTH_MODE=host-managed`
-  ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:437),
-  [src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:465)).
+  ([src/constellation/transport.zig:437](../../src/constellation/transport.zig#L437),
+  [src/constellation/transport.zig:465](../../src/constellation/transport.zig#L465)).
 - Request headers already identify the client and the conversation:
   `x-constellation-client: cxn`, `x-constellation-client-id: cxn`,
   `session-id`, and `x-constellation-conversation-id`
-  ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:474)).
+  ([src/constellation/transport.zig:474](../../src/constellation/transport.zig#L474)).
   Optional signaling headers (`x-constellation-profile`,
   `x-constellation-phase`, `x-constellation-task-class`,
   `x-constellation-complexity`, `x-constellation-reasoning-need`) are
   added by profile
-  ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:490)).
+  ([src/constellation/transport.zig:490](../../src/constellation/transport.zig#L490)).
 - The body is OpenAI Responses API: `model`, `store:false`,
   `stream:true`, `instructions`, `input`, `tools` and `tool_choice`
   when tools exist, `reasoning.effort`, optional
   `max_output_tokens`, and an optional `constellation` signaling
   envelope object
-  ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:211),
-  [src/constellation/signaling.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/signaling.zig:262)).
+  ([src/constellation/transport.zig:211](../../src/constellation/transport.zig#L211),
+  [src/constellation/signaling.zig:262](../../src/constellation/signaling.zig#L262)).
 - The response is Responses SSE. `cxn` reduces `response.output_text`
   deltas, reasoning deltas, and `function_call` items into its own
   event stream (`content_delta`, `reasoning_delta`, `tool_started`,
   `tool_input_delta`)
-  ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:716),
-  [src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:835)).
+  ([src/constellation/transport.zig:716](../../src/constellation/transport.zig#L716),
+  [src/constellation/transport.zig:835](../../src/constellation/transport.zig#L835)).
   Router decision headers (`x-constellation-route-*`, seat pressure,
   context window, signal acceptance) are captured into
   `RouteTelemetry` and surfaced in ACP `_meta.constellation`
-  ([src/constellation/runtime.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/runtime.zig:396),
-  [src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:696)).
+  ([src/constellation/runtime.zig:396](../../src/constellation/runtime.zig#L396),
+  [src/constellation/transport.zig:696](../../src/constellation/transport.zig#L696)).
 - There is no server-side session on this path. `cxn` resends the
   whole projected history on every step, including stored provider
   replay parts (reasoning items) where the provider issued them
-  ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:101)).
+  ([src/constellation/transport.zig:101](../../src/constellation/transport.zig#L101)).
   Tool results are ordinary `function_call_output` items in `input`;
   `cxn` executes the tool locally, appends the result, and sends the
   next request. That loop is the upstream agent orchestrator, not
@@ -141,61 +140,61 @@ is optional decoration; each item reaches the model today.
 
 1. **System prompt.** The orchestrator assembles a stable prefix from
    `config.system_prompt` (the fx system prompt,
-   [src/builtins/system_prompt.md](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/builtins/system_prompt.md:1),
+   [src/builtins/system_prompt.md:1](../../src/builtins/system_prompt.md#L1),
    "You are fx, a local coding CLI assistant with tool access"),
    `config.custom_tool_guidance`, the skill catalog text,
    `config.host_instructions`, an optional model prompt overlay, and
    static project context (session-start rules, including `AGENTS.md`
    content)
-   ([src/core/agent/runtime/orchestrator.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/core/agent/runtime/orchestrator.zig:7416)).
+   ([src/core/agent/runtime/orchestrator.zig:7416](../../src/core/agent/runtime/orchestrator.zig#L7416)).
    `buildProviderPrompt` puts that prefix in the `instructions` lane
    and history plus the current user message in the `messages` lane
-   ([src/core/agent/runtime/prompt_context.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/core/agent/runtime/prompt_context.zig:228)).
+   ([src/core/agent/runtime/prompt_context.zig:228](../../src/core/agent/runtime/prompt_context.zig#L228)).
    The Constellation transport joins all instructions with blank
    lines into the Responses `instructions` field, falling back to
    "You are a helpful assistant." when empty
-   ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:225)).
+   ([src/constellation/transport.zig:225](../../src/constellation/transport.zig#L225)).
 2. **Turn context.** `buildTurnContextFragment` emits
    `<fx-turn-context>` with workspace root, cwd, OS, shell, date,
    home directory, git branch, worktree state, and GitHub repo
    identity
-   ([src/builtins/context.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/builtins/context.zig:2796)).
+   ([src/builtins/context.zig:2796](../../src/builtins/context.zig#L2796)).
    A frozen copy rides in instructions on every request; when it
    changes, an `<fx-context-update>` note joins the conversation at
    the step boundary
-   ([src/core/agent/runtime/runtime_context.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/core/agent/runtime/runtime_context.zig:1)).
+   ([src/core/agent/runtime/runtime_context.zig:1](../../src/core/agent/runtime/runtime_context.zig#L1)).
    Scoped rules discovered mid-turn ride on tool results as context
    notes (`carryContextNotes`, D93)
-   ([src/core/agent/stream_provider.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/core/agent/stream_provider.zig:286)).
+   ([src/core/agent/stream_provider.zig:286](../../src/core/agent/stream_provider.zig#L286)).
 3. **Tools.** Built-in tool specs (shell, read/write/edit/search,
    toolbox, subagents, web search/fetch, and more, in
-   [src/builtins/tools.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/builtins/tools.zig:124))
+   [src/builtins/tools.zig:124](../../src/builtins/tools.zig#L124))
    are projected by mode and serialized to Responses `tools` with
    `tool_choice` and `parallel_tool_calls`
-   ([src/constellation/transport.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/transport.zig:261)).
+   ([src/constellation/transport.zig:261](../../src/constellation/transport.zig#L261)).
    MCP and dynamic tools join the same selection.
 4. **Skills.** A skill catalog section joins the stable prefix,
    explicitly named skill text rides on the turn's own message, and a
    toolbox menu is injected before the first step
-   ([src/core/agent/runtime/orchestrator.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/core/agent/runtime/orchestrator.zig:6756)).
+   ([src/core/agent/runtime/orchestrator.zig:6756](../../src/core/agent/runtime/orchestrator.zig#L6756)).
 5. **Policy.** Every tool execution passes the permission engine
-   ([src/core/permissions/permissions.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/core/permissions/permissions.zig:39),
+   ([src/core/permissions/permissions.zig:39](../../src/core/permissions/permissions.zig#L39),
    R4.1: "Every agent action goes through permissions. No bypass").
    In `auto` mode the Constellation reviewer sends a second model
    request to the same `/responses` endpoint
-   ([src/constellation/permission_reviewer.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/permission_reviewer.zig:19)).
+   ([src/constellation/permission_reviewer.zig:19](../../src/constellation/permission_reviewer.zig#L19)).
    The system prompt also carries fx safety policy in prose
    (item 1 above).
 6. **Agent loop.** The orchestrator owns step limits, compaction,
    recovery and retries, error-handler subturns (refusal recovery,
    fallback judging), subagent spawning, and workspace capture. The
    Constellation error-handler middleware wraps the stream provider
-   ([src/constellation/bundle.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/bundle.zig:79)).
+   ([src/constellation/bundle.zig:79](../../src/constellation/bundle.zig#L79)).
 7. **Signaling.** The deterministic analyzer derives phase, task
    class, complexity, and reasoning need from harness message and
    tool state and sends them as headers and/or the
    `constellation` body envelope
-   ([src/constellation/signaling.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/signaling.zig:132)).
+   ([src/constellation/signaling.zig:132](../../src/constellation/signaling.zig#L132)).
    This is harness inference about the turn. Tunnel mode suppresses
    it (section 4), because there is no harness turn to classify and
    because sending it would misrepresent a tunneled turn as a harness
@@ -389,7 +388,7 @@ differences, serialized by a new downstream transport
   with its own tools enabled — the change is router-side.
 - `model`: the selected model, normalized as today
   (`gateway:`/`constellation:`/`cxn:` prefixes stripped,
-  [src/constellation/runtime.zig](/home/agi/.t3/worktrees/cxn/feat-raw-tunnel-mode-de-6ade181ce124a9e4/src/constellation/runtime.zig:354)).
+  [src/constellation/runtime.zig:354](../../src/constellation/runtime.zig#L354)).
   `constellation/auto|smart|efficient` workflow aliases are rejected
   in tunnel mode with an explicit error: an alias is a harness
   routing instruction, and a tunnel turn has no harness to route.
