@@ -1101,9 +1101,12 @@ appliance (breadcrumbs: `src/constellation/tunnel.zig`,
 `src/constellation/tunnel_transport.zig`,
 `tests/e2e/cxn-raw-tunnel.test.ts`):
 
-- Selection: `--tunnel <runtime>` / `CXN_TUNNEL`, with `FX_MODEL` to pin a
-  model. The offered models are the catalog entries with `"tunnel": true`
-  whose `runtime` matches the selection.
+- Start the ACP server with `cxn acp --tunnel auto` to offer all native
+  models, or use `cxn acp --tunnel=codex` to select a single runtime.
+  Both flag forms override `CXN_TUNNEL` without requiring a profile.
+  Use `--tunnel off` to disable a wrapper's selection. Set `FX_MODEL` to
+  pin a model. The catalog must mark it with `"tunnel": true` and its
+  `runtime` must match the selection.
 - Gate: HTTPS, or plain HTTP to loopback, plus the `raw-tunnel-v1`
   catalog capability. A session on any other model is refused. `cxn`
   reads the catalog again first, because the router offers a model only

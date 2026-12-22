@@ -111,8 +111,8 @@ class AcpClient {
   /// Returns a result, "ignore" to leave the request open, or undefined for the default.
   public onServerRequest?: (msg: any) => unknown;
 
-  constructor(cwd: string, env: Record<string, string>) {
-    this.proc = nodeSpawn(CXN_BIN, ["acp"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  constructor(cwd: string, env: Record<string, string>, args: string[] = []) {
+    this.proc = nodeSpawn(CXN_BIN, ["acp", ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stderr?.on("data", (chunk: Buffer) => {
       this.stderr += chunk.toString("utf8");
     });
@@ -236,6 +236,46 @@ async function startTunnelSession(appliance: ReturnType<typeof startFakeApplianc
 }
 
 describe("cxn raw tunnel mode", () => {
+  test("acp accepts either tunnel flag spelling without a profile and overrides the environment", async () => {
+    for (const args of [["--tunnel", "codex"], ["--tunnel=codex"]]) {
+      const { homeDir, workDir } = makeTempEnv();
+      const appliance = startFakeAppliance([doneTurn], {
+        models: [...TUNNEL_MODELS, { id: "vendor/example", runtime: "codex", tunnel: true }],
+      });
+      cleanupRouters.push(appliance.stop);
+      const client = new AcpClient(workDir, cleanEnv({
+        HOME: homeDir, CXN_ROUTER_URL: appliance.baseUrl, CXN_API_KEY: "tunnel-test-key",
+        CXN_TUNNEL: "claude-code", FX_MODEL: "vendor/example",
+      }), args);
+      cleanupClients.push(client);
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const { sessionId, models } = (await client.request("session/new", { cwd: workDir, mcpServers: [] })).result;
+      expect(models.availableModels.map((m: any) => m.modelId)).toEqual(["vendor/example"]);
+      expect((await client.request("session/prompt", prompt(sessionId))).result.stopReason).toBe("end_turn");
+      const requests = appliance.requests.filter((r) => r.path.endsWith("/responses"));
+      expect(requests).toHaveLength(1);
+      expect(requests[0].headers["x-constellation-tunnel"]).toBe("codex");
+      expect((requests[0].body!.constellation as any).runtime).toBe("codex");
+      expect(client.stderr).toBe("");
+    }
+  }, TIMEOUT);
+
+  test("documents the tunnel flag only for cxn acp and rejects invalid values before launch", () => {
+    const { homeDir, workDir } = makeTempEnv();
+    const env = cleanEnv({ HOME: homeDir, CXN_ROUTER_URL: "http://127.0.0.1:1/api/v1" });
+    const run = (bin: string, args: string[]) => Bun.spawnSync([bin, "acp", ...args], { cwd: workDir, env, stdin: "ignore" });
+    expect(run(CXN_BIN, ["--help"]).stdout.toString()).toContain("--tunnel <runtime>");
+    const fx = resolve(import.meta.dirname, "../../zig-out/bin/fx");
+    expect(run(fx, ["--help"]).stdout.toString()).not.toContain("--tunnel");
+    expect(run(fx, ["--tunnel", "codex"]).exitCode).toBe(2);
+    for (const args of [["--tunnel"], ["--tunnel="], ["--tunnel", "bad/runtime"], ["--tunnel", "--model"]]) {
+      const result = run(CXN_BIN, args);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr.toString()).toContain("--tunnel");
+      expect(result.stdout.toString()).toBe("");
+    }
+  }, TIMEOUT);
+
   test("offers only the selected runtime's models and sends an unaltered turn with no instructions or tools", async () => {
     const { homeDir, workDir } = makeTempEnv();
     const appliance = startFakeAppliance([

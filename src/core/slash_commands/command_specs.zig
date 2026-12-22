@@ -464,6 +464,7 @@ fn cxnTopLevelText(kind: ?TopLevelKind) CxnTopLevelText {
     const command = kind orelse return .{};
     if (!constellation_runtime.isCxnMode()) return .{};
     return switch (command) {
+        .acp => .{ .usage = @import("../../builtins/commands.zig").cxn_acp_usage },
         .login => .{ .usage = cxn_login_usage, .row_usage = cxn_login_usage, .summary = cxn_login_summary },
         .logout => .{ .usage = cxn_logout_usage, .row_usage = cxn_logout_usage, .summary = cxn_logout_summary },
         // `runCxnUpgrade` in cli_surface.zig rejects `--channel dev` and
@@ -515,7 +516,10 @@ fn topLevelEntryUsage(entry: TopLevelHelpEntry) []const u8 {
 }
 
 pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, kind: TopLevelKind) ![]u8 {
-    const spec = topLevelSpec(registry, kind);
+    var spec = topLevelSpec(registry, kind);
+    if (kind == .acp and constellation_runtime.isCxnMode()) {
+        spec.options = &@import("../../builtins/commands.zig").cxn_acp_options;
+    }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 

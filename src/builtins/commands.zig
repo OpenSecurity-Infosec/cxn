@@ -125,6 +125,12 @@ pub const acp_options = agentRunOptions("sessions this server starts", .without_
 
 pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>]";
 
+// Downstream hook (cxn): only the Constellation ACP server supports a tunnel.
+pub const cxn_acp_options = acp_options ++ [_]command_specs.OptionDoc{
+    .{ .flag = "--tunnel <runtime>", .description = "Use a native router runtime, auto for all offered runtimes, or off to disable CXN_TUNNEL" },
+};
+pub const cxn_acp_usage = acp_usage ++ " [--tunnel <runtime>]";
+
 pub const pr_options = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted pull request via the GitHub CLI" },
 };

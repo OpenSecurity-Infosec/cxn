@@ -59,6 +59,7 @@ const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const constellation_runtime = @import("../../constellation/runtime.zig");
 const constellation_upgrade = @import("../../constellation/upgrade.zig");
+const constellation_tunnel = @import("../../constellation/tunnel.zig");
 const constellation_login = @import("../../constellation/login.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -418,6 +419,7 @@ const SessionForkOptions = struct {
 };
 
 const AcpOptions = struct {
+    tunnel: ?[]const u8 = null,
     agent: agent_run_flags.Overrides = .{},
     log_file: ?[]const u8 = null,
 
@@ -1758,11 +1760,20 @@ fn runNonInteractiveWithDeps(
                     } else {
                         try writeFlagFailure(alloc, deps, .acp, rest);
                     }
-                    try writeStderr(deps, "usage: fx " ++ builtin_commands.acp_usage ++ "\n");
+                    try writeStderr(deps, if (constellation_runtime.isCxnMode())
+                        "usage: cxn " ++ builtin_commands.cxn_acp_usage ++ "\n"
+                    else
+                        "usage: fx " ++ builtin_commands.acp_usage ++ "\n");
                     return usage_failure;
                 },
             };
             defer acp_opts.deinit(alloc);
+            if (acp_opts.tunnel) |selection| {
+                constellation_tunnel.setForcedSelection(selection) catch {
+                    try writeStderr(deps, "cxn acp: --tunnel needs a runtime ID, auto, or off\n");
+                    return usage_failure;
+                };
+            }
             try cfg.acp_runner.run(alloc, .{
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
@@ -3258,7 +3269,7 @@ fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
         .workspace => &builtin_commands.workspace_options,
         .config => &builtin_commands.config_parse_options,
         .session => &builtin_commands.session_options,
-        .acp => &builtin_commands.acp_options,
+        .acp => acpOptions(),
         .pr, .issue => &builtin_commands.pr_options,
         else => null,
     };
@@ -3268,7 +3279,11 @@ fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
 fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: anytype) !void {
     const problem = try flagProblem(alloc, kind, args) orelse return;
     defer alloc.free(problem);
-    try writeStderrLine(alloc, deps, "fx {s}: ", @tagName(kind));
+    if (kind == .acp and constellation_runtime.isCxnMode()) {
+        try writeStderr(deps, "cxn acp: ");
+    } else {
+        try writeStderrLine(alloc, deps, "fx {s}: ", @tagName(kind));
+    }
     try writeStderr(deps, problem);
     try writeStderr(deps, "\n");
 }
@@ -4405,23 +4420,30 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-const AcpFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, log_file };
-const acp_flag_ids = cli_flags.idTable(AcpFlag, &builtin_commands.acp_options);
+const AcpFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, log_file, tunnel };
+const acp_flag_ids = cli_flags.idTable(AcpFlag, &builtin_commands.cxn_acp_options);
+
+// The cxn list appends to the fx list, so both use the same flag indices.
+fn acpOptions() []const command_specs.OptionDoc {
+    return if (constellation_runtime.isCxnMode()) &builtin_commands.cxn_acp_options else &builtin_commands.acp_options;
+}
 
 fn parseAcpArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !AcpOptions {
     var opts = AcpOptions{};
     errdefer opts.deinit(alloc);
-    var parser: cli_flags.Parser = .init(&builtin_commands.acp_options, args);
+    const docs = acpOptions();
+    var parser: cli_flags.Parser = .init(docs, args);
     while (parser.next() catch return error.InvalidAcpArgs) |item| switch (item) {
         .positional => return error.InvalidAcpArgs,
         .option => |match| {
             const id = acp_flag_ids[match.index].?;
             if (agent_run_flags.fromId(id)) |flag| {
-                try applyAgentFlag(alloc, &opts.agent, flag, &builtin_commands.acp_options, match, bad);
+                try applyAgentFlag(alloc, &opts.agent, flag, docs, match, bad);
                 continue;
             }
             switch (id) {
                 .log_file => opts.log_file = match.value.?,
+                .tunnel => opts.tunnel = match.value.?,
                 else => unreachable,
             }
         },

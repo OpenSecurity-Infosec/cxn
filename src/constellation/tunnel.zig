@@ -75,10 +75,10 @@ pub fn lookupOffer(raw_model: []const u8) ?Offer {
 
 var forced_selection: ?[]const u8 = null;
 
-/// Borrows `selection`, a command-line argument, for the process. Called
-/// while arguments are parsed, before any other thread starts.
+/// Borrows the command-line argument for the lifetime of the ACP server.
+/// Called before the server starts its workers.
 pub fn setForcedSelection(selection: []const u8) error{InvalidTunnelValue}!void {
-    if (!isValidRuntimeId(selection)) return error.InvalidTunnelValue;
+    if (!isValidRuntimeId(selection) or selection[0] == '-') return error.InvalidTunnelValue;
     forced_selection = selection;
 }
 
@@ -92,7 +92,7 @@ fn selectedRuntime() ?[]const u8 {
 }
 
 pub fn isTunnelSelected() bool {
-    return selectedRuntime() != null;
+    return runtime.isCxnMode() and selectedRuntime() != null;
 }
 
 /// True when `value` names this runtime, its family (`claude` for

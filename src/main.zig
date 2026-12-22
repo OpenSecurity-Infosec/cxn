@@ -4762,19 +4762,6 @@ fn parseAndStripCxnProfileArgs(
             try constellation.profiles.setActiveProfileName(val);
             continue;
         }
-        // Downstream hook (cxn): raw tunnel runtime selection.
-        if (!stop_flags and std.mem.eql(u8, arg, "--tunnel")) {
-            if (i + 1 >= args.len) return error.MissingTunnelValue;
-            i += 1;
-            try constellation.tunnel.setForcedSelection(args[i]);
-            continue;
-        }
-        if (!stop_flags and std.mem.startsWith(u8, arg, "--tunnel=")) {
-            const val = arg["--tunnel=".len..];
-            if (val.len == 0) return error.MissingTunnelValue;
-            try constellation.tunnel.setForcedSelection(val);
-            continue;
-        }
         out[out_len] = arg;
         out_len += 1;
     }

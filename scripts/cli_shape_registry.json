@@ -442,6 +442,7 @@
     "COLORTERM",
     "COLUMNS",
     "COMSPEC",
+    "CXN_TUNNEL",
     "DISPLAY",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM",
